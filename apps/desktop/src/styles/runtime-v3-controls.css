@@ -1,0 +1,1454 @@
+/* ==========================================================================
+   Phase 3A 运行时原生交互控件样式（沉静、克制、全 tokens.css 令牌驱动）：
+   - ContextUsageControl（16px 进度环 + Portal 浮层 + 原生压缩与自动压缩开关）
+   - RewindConfirmModal 与 StagedRewindBanner（3 级回退确认与两阶段暂存条）
+   - SideQuestionPopover（/btw 独立只读支线问答 Portal 浮层）
+   约束：零硬编码 #hex、零 transition: all、字号不低于 11px、保留焦点环与降动效
+   ========================================================================== */
+
+/* ---------- 1. Composer 右侧上下文进度环与 /btw 图标入口 ---------- */
+
+.zf-ctx-ring-trigger,
+.zf-btw-icon-trigger {
+  height: 28px;
+  padding: 0 7px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-btw-icon-trigger {
+  width: 28px;
+  padding: 0;
+}
+
+.zf-ctx-ring-trigger:hover:not(:disabled),
+.zf-ctx-ring-trigger.is-active,
+.zf-btw-icon-trigger:hover:not(:disabled),
+.zf-btw-icon-trigger.is-active {
+  background: var(--zf-bg-hover);
+  border-color: var(--zf-border-subtle);
+  color: var(--zf-text-primary);
+}
+
+.zf-ctx-ring-trigger.is-warn {
+  color: var(--zf-warn-fg);
+}
+
+.zf-ctx-ring-trigger.is-danger {
+  color: var(--zf-err-fg);
+}
+
+.zf-ctx-ring-trigger:disabled,
+.zf-btw-icon-trigger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.zf-ctx-ring-svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.zf-ctx-ring-track {
+  fill: none;
+  stroke: var(--zf-border-default);
+}
+
+.zf-ctx-ring-arc {
+  fill: none;
+  stroke: var(--zf-text-secondary);
+  stroke-linecap: round;
+  transition: stroke-dashoffset var(--zf-duration-base) var(--zf-ease),
+    stroke var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-ctx-ring-arc.is-warn {
+  stroke: var(--zf-warn);
+}
+
+.zf-ctx-ring-arc.is-danger {
+  stroke: var(--zf-err);
+}
+
+.zf-ctx-ring-pct {
+  font-size: var(--zf-text-2xs);
+  line-height: 1;
+}
+
+/* ---------- 2. ContextUsageControl Portal 浮层 ---------- */
+
+.zf-ctx-popover {
+  position: fixed;
+  z-index: var(--zf-z-popover);
+  width: 312px;
+  max-width: calc(100vw - 16px);
+  padding: 12px;
+  border-radius: var(--zf-radius-lg);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-elevated);
+  box-shadow: var(--zf-shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.zf-ctx-pop-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.zf-ctx-pop-title {
+  font-size: var(--zf-text-xs);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+}
+
+.zf-ctx-pop-ratio {
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  color: var(--zf-text-secondary);
+  white-space: nowrap;
+}
+
+.zf-ctx-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.zf-ctx-bar-track {
+  position: relative;
+  width: 100%;
+  height: 5px;
+  border-radius: var(--zf-radius-pill);
+  background: var(--zf-bg-inset);
+  overflow: visible;
+}
+
+.zf-ctx-bar-fill {
+  height: 100%;
+  border-radius: var(--zf-radius-pill);
+  background: var(--zf-text-secondary);
+  transition: width var(--zf-duration-base) var(--zf-ease),
+    background-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-ctx-bar-fill.is-warn {
+  background: var(--zf-warn);
+}
+
+.zf-ctx-bar-fill.is-danger {
+  background: var(--zf-err);
+}
+
+.zf-ctx-bar-marker {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  padding: 0 3px;
+  box-sizing: content-box;
+  background: var(--zf-warn);
+  background-clip: content-box;
+  border-radius: var(--zf-radius-pill);
+  transform: translateX(-50%);
+  cursor: help;
+}
+
+.zf-ctx-meta-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.zf-ctx-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  line-height: 1.4;
+}
+
+.zf-ctx-meta-val {
+  color: var(--zf-text-secondary);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.zf-ctx-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.zf-ctx-section-label {
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  color: var(--zf-text-muted);
+}
+
+.zf-ctx-breakdown-bar {
+  display: flex;
+  width: 100%;
+  height: 4px;
+  border-radius: var(--zf-radius-pill);
+  overflow: hidden;
+  background: var(--zf-bg-inset);
+  gap: 1px;
+}
+
+.zf-ctx-breakdown-seg {
+  height: 100%;
+  min-width: 2px;
+}
+
+.zf-ctx-breakdown-seg.is-s1,
+.zf-ctx-breakdown-dot.is-s1 {
+  background: var(--zf-chart-series-1);
+}
+
+.zf-ctx-breakdown-seg.is-s2,
+.zf-ctx-breakdown-dot.is-s2 {
+  background: var(--zf-chart-series-2);
+}
+
+.zf-ctx-breakdown-seg.is-s3,
+.zf-ctx-breakdown-dot.is-s3 {
+  background: var(--zf-chart-series-3);
+}
+
+.zf-ctx-breakdown-seg.is-s4,
+.zf-ctx-breakdown-dot.is-s4 {
+  background: var(--zf-chart-series-4);
+}
+
+.zf-ctx-breakdown-seg.is-s5,
+.zf-ctx-breakdown-dot.is-s5 {
+  background: var(--zf-chart-series-5);
+}
+
+.zf-ctx-breakdown-seg.is-s6,
+.zf-ctx-breakdown-dot.is-s6 {
+  background: var(--zf-chart-other);
+}
+
+.zf-ctx-breakdown-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.zf-ctx-breakdown-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-secondary);
+}
+
+.zf-ctx-breakdown-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-ctx-breakdown-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--zf-radius-pill);
+  flex-shrink: 0;
+}
+
+.zf-ctx-compact-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.zf-ctx-compact-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-xs);
+  line-height: 1.4;
+  transition: border-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-ctx-compact-input::placeholder {
+  color: var(--zf-text-faint);
+}
+
+.zf-ctx-compact-input:focus-visible {
+  outline: none;
+  border-color: var(--zf-accent-border);
+  box-shadow: 0 0 0 2px var(--zf-focus-ring);
+}
+
+.zf-ctx-compact-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-well);
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-ctx-compact-btn.is-full {
+  width: 100%;
+}
+
+.zf-ctx-compact-btn:hover:not(:disabled) {
+  background: var(--zf-bg-hover);
+  border-color: var(--zf-border-strong);
+}
+
+.zf-ctx-compact-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.zf-ctx-compact-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--zf-radius-sm);
+  background: var(--zf-bg-well);
+  border: 1px solid var(--zf-border-subtle);
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-secondary);
+  line-height: 1.45;
+}
+
+.zf-ctx-compact-status.is-completed {
+  background: var(--zf-ok-soft);
+  border-color: var(--zf-ok-border);
+  color: var(--zf-ok-fg);
+}
+
+.zf-ctx-compact-status.is-failed {
+  background: var(--zf-err-soft);
+  border-color: var(--zf-err-border);
+  color: var(--zf-err-fg);
+}
+
+.zf-ctx-compact-status-icon {
+  margin-top: 1px;
+  flex-shrink: 0;
+}
+
+.zf-ctx-auto-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.zf-ctx-auto-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.zf-ctx-auto-label {
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  color: var(--zf-text-primary);
+}
+
+.zf-ctx-auto-hint {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  line-height: 1.35;
+}
+
+/* ---------- 3. RewindConfirmModal 与 StagedRewindBanner ---------- */
+
+.zf-rewind-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.zf-rewind-desc {
+  margin: 0;
+  font-size: var(--zf-text-sm);
+  color: var(--zf-text-secondary);
+  line-height: 1.55;
+}
+
+.zf-rewind-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.zf-rewind-option {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-rewind-option:hover:not(:disabled) {
+  background: var(--zf-bg-hover);
+  border-color: var(--zf-border-strong);
+}
+
+.zf-rewind-option.is-selected {
+  border-color: var(--zf-accent-border);
+  background: var(--zf-accent-soft);
+}
+
+.zf-rewind-option:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.zf-rewind-option-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--zf-text-sm);
+  font-weight: 500;
+}
+
+.zf-rewind-option-radio {
+  width: 14px;
+  height: 14px;
+  border-radius: var(--zf-radius-pill);
+  border: 1.5px solid var(--zf-border-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.zf-rewind-option.is-selected .zf-rewind-option-radio {
+  border-color: var(--zf-accent);
+}
+
+.zf-rewind-option-radio-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--zf-radius-pill);
+  background: var(--zf-accent);
+}
+
+.zf-staged-rewind-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+  padding: 6px 10px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-warn-border);
+  background: var(--zf-warn-soft);
+  color: var(--zf-warn-fg);
+  font-size: var(--zf-text-xs);
+}
+
+.zf-staged-rewind-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.zf-staged-rewind-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zf-staged-rewind-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-staged-rewind-btn:hover:not(:disabled) {
+  background: var(--zf-bg-hover);
+  border-color: var(--zf-border-strong);
+}
+
+.zf-staged-rewind-btn.is-primary {
+  background: var(--zf-primary-bg);
+  color: var(--zf-primary-fg);
+  border-color: transparent;
+}
+
+.zf-staged-rewind-btn.is-primary:hover:not(:disabled) {
+  background: var(--zf-primary-bg-hover);
+}
+
+.zf-staged-rewind-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ---------- 4. SideQuestionPopover（/btw 独立只读支线问答浮层） ---------- */
+
+.zf-btw-popover {
+  position: fixed;
+  z-index: var(--zf-z-popover);
+  width: min(420px, calc(100vw - 24px));
+  max-height: min(520px, calc(100vh - 80px));
+  border-radius: var(--zf-radius-lg);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-elevated);
+  box-shadow: var(--zf-shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.zf-btw-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  flex-shrink: 0;
+}
+
+.zf-btw-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.zf-btw-title {
+  font-size: var(--zf-text-sm);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+  white-space: nowrap;
+}
+
+.zf-btw-route-tag {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--zf-radius-pill);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-well);
+  color: var(--zf-text-muted);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.zf-btw-close-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-btw-close-btn:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-btw-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.zf-btw-empty {
+  margin: auto 0;
+  text-align: center;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+  padding: 16px 8px;
+}
+
+.zf-btw-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.zf-btw-turn.is-user {
+  align-items: flex-end;
+}
+
+.zf-btw-user-bubble {
+  max-width: 88%;
+  padding: 7px 10px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-user-bubble-border);
+  background: var(--zf-user-bubble-bg);
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-xs);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.zf-btw-assistant-card {
+  padding: 8px 10px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-xs);
+  line-height: 1.55;
+}
+
+.zf-btw-assistant-card.is-error {
+  border-color: var(--zf-err-border);
+  background: var(--zf-err-soft);
+  color: var(--zf-err-fg);
+}
+
+.zf-btw-asking-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-btw-footer {
+  padding: 10px 12px;
+  border-top: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-well);
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.zf-btw-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  max-height: 96px;
+  padding: 6px 9px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  font-family: var(--zf-font-sans);
+  font-size: var(--zf-text-xs);
+  line-height: 1.45;
+  resize: none;
+  transition: border-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-btw-input::placeholder {
+  color: var(--zf-text-faint);
+}
+
+.zf-btw-input:focus-visible {
+  outline: none;
+  border-color: var(--zf-accent-border);
+  box-shadow: 0 0 0 2px var(--zf-focus-ring);
+}
+
+.zf-btw-send-btn {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid transparent;
+  background: var(--zf-primary-bg);
+  color: var(--zf-primary-fg);
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-btw-send-btn:hover:not(:disabled) {
+  background: var(--zf-primary-bg-hover);
+}
+
+.zf-btw-send-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ---------- 5. 超长思考有界滚动与流式纯文本尾部 ---------- */
+
+.zf-tl-thinking-wrap {
+  margin: 4px 0 8px 23px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.zf-tl-thinking-wrap .zf-tl-thinking-expanded {
+  margin: 0;
+  padding-right: 4px;
+}
+
+.zf-tl-thinking-expanded.is-unbounded {
+  max-height: none;
+  overflow-y: visible;
+}
+
+.zf-tl-thinking-tail-note {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  line-height: 1.4;
+}
+
+.zf-tl-thinking-plain {
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-sm);
+  line-height: 1.65;
+}
+
+.zf-tl-thinking-footer {
+  display: flex;
+  align-items: center;
+  padding-top: 2px;
+}
+
+.zf-tl-thinking-toggle-btn {
+  padding: 2px 6px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-muted);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-tl-thinking-toggle-btn:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+/* ---------- 6. TurnDiffSheet 原生轮次变更查看器 ---------- */
+
+.zf-tdiff-root {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+}
+
+.zf-tdiff-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  flex-shrink: 0;
+}
+
+.zf-tdiff-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.zf-tdiff-header-icon {
+  color: var(--zf-text-secondary);
+  flex-shrink: 0;
+}
+
+.zf-tdiff-title {
+  font-size: var(--zf-text-sm);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+  white-space: nowrap;
+}
+
+.zf-tdiff-cumulative-tag {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--zf-radius-pill);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-well);
+  color: var(--zf-text-muted);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.zf-tdiff-count {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  white-space: nowrap;
+}
+
+.zf-tdiff-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.zf-tdiff-icon-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-tdiff-icon-btn:hover:not(:disabled) {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-tdiff-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.zf-tdiff-turn-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  overflow-x: auto;
+  flex-shrink: 0;
+  overscroll-behavior: contain;
+}
+
+.zf-tdiff-turn-pill {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--zf-radius-pill);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-well);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-tdiff-turn-pill:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-tdiff-turn-pill.is-active {
+  background: var(--zf-accent-soft);
+  border-color: var(--zf-accent-border);
+  color: var(--zf-text-primary);
+}
+
+.zf-tdiff-turn-pill-count {
+  color: var(--zf-text-muted);
+}
+
+.zf-tdiff-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 14px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.zf-tdiff-empty {
+  margin: auto 0;
+  padding: 36px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--zf-text-muted);
+  font-size: var(--zf-text-xs);
+}
+
+.zf-tdiff-file-index {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-well);
+}
+
+.zf-tdiff-file-index-row {
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-tdiff-file-index-row:hover,
+.zf-tdiff-file-index-row.is-active {
+  background: var(--zf-bg-hover);
+}
+
+.zf-tdiff-file-index-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+}
+
+.zf-tdiff-status-badge {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--zf-radius-xs);
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.zf-tdiff-status-badge.is-added {
+  background: var(--zf-diff-add-bg);
+  color: var(--zf-diff-add-fg);
+}
+
+.zf-tdiff-status-badge.is-deleted {
+  background: var(--zf-diff-del-bg);
+  color: var(--zf-diff-del-fg);
+}
+
+.zf-tdiff-status-badge.is-modified {
+  background: var(--zf-info-soft);
+  color: var(--zf-info-fg);
+}
+
+.zf-tdiff-status-badge.is-renamed {
+  background: var(--zf-warn-soft);
+  color: var(--zf-warn-fg);
+}
+
+.zf-tdiff-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.zf-tdiff-file-card {
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-canvas);
+  overflow: hidden;
+}
+
+.zf-tdiff-file-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-well);
+}
+
+.zf-tdiff-file-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.zf-tdiff-file-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zf-tdiff-rename-from {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.zf-tdiff-drawer-layer {
+  inset: 0;
+  z-index: var(--zf-z-modal);
+  display: flex;
+  justify-content: flex-end;
+  pointer-events: auto;
+}
+
+.zf-tdiff-drawer-layer.is-pane {
+  position: absolute;
+}
+
+.zf-tdiff-drawer-layer.is-viewport {
+  position: fixed;
+}
+
+.zf-tdiff-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--zf-backdrop);
+  opacity: 0.35;
+}
+
+.zf-tdiff-drawer-panel {
+  position: relative;
+  width: min(560px, 94%);
+  max-width: 100%;
+  height: 100%;
+  background: var(--zf-bg-surface);
+  border-left: 1px solid var(--zf-border-default);
+  box-shadow: var(--zf-shadow-lg);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* ---------- 7. ComposerQueueTray 暂停条、行内编辑与 Pi 队列模式菜单 ---------- */
+
+.zf-tl-queue-tray.is-native-compact {
+  padding: 6px 10px;
+}
+
+.zf-queue-hold-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 8px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid var(--zf-warn-border);
+  background: var(--zf-warn-soft);
+  color: var(--zf-warn-fg);
+  font-size: var(--zf-text-xs);
+}
+
+.zf-queue-hold-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.zf-queue-hold-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zf-queue-tray-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.zf-queue-tray-header-row .zf-tl-queue-head {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+.zf-queue-header-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.zf-queue-mode-trigger {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-well);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-queue-mode-trigger:hover:not(:disabled),
+.zf-queue-mode-trigger.is-active {
+  background: var(--zf-bg-hover);
+  border-color: var(--zf-border-default);
+  color: var(--zf-text-primary);
+}
+
+.zf-queue-mode-trigger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.zf-queue-mode-menu {
+  position: fixed;
+  z-index: var(--zf-z-popover);
+  width: 240px;
+  max-width: calc(100vw - 16px);
+  padding: 6px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-elevated);
+  box-shadow: var(--zf-shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.zf-queue-mode-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.zf-queue-mode-section-title {
+  padding: 4px 8px 2px;
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  color: var(--zf-text-muted);
+}
+
+.zf-queue-mode-option {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-xs);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-queue-mode-option:hover:not(:disabled) {
+  background: var(--zf-bg-hover);
+}
+
+.zf-queue-mode-option.is-active {
+  background: var(--zf-accent-soft);
+  color: var(--zf-text-primary);
+  font-weight: 500;
+}
+
+.zf-queue-mode-option.is-danger {
+  color: var(--zf-err-fg);
+}
+
+.zf-queue-mode-option.is-danger:hover:not(:disabled) {
+  background: var(--zf-err-soft);
+}
+
+.zf-queue-mode-option:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.zf-queue-mode-danger-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.zf-queue-mode-divider {
+  height: 1px;
+  margin: 2px 4px;
+  background: var(--zf-border-subtle);
+}
+
+.zf-tl-queue-item.is-editing {
+  padding: 4px 0;
+  align-items: stretch;
+}
+
+.zf-queue-inline-editor {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-well);
+}
+
+.zf-queue-inline-attachments {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.zf-queue-inline-textarea {
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 6px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  font-family: var(--zf-font-sans);
+  font-size: var(--zf-text-xs);
+  line-height: 1.45;
+  resize: vertical;
+  transition: border-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-queue-inline-textarea:focus-visible {
+  outline: none;
+  border-color: var(--zf-accent-border);
+  box-shadow: 0 0 0 2px var(--zf-focus-ring);
+}
+
+.zf-queue-inline-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.zf-queue-inline-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-queue-inline-btn:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-queue-inline-btn.is-primary {
+  background: var(--zf-primary-bg);
+  color: var(--zf-primary-fg);
+  border-color: transparent;
+}
+
+.zf-queue-inline-btn.is-primary:hover {
+  background: var(--zf-primary-bg-hover);
+}
+
+.zf-tl-queue-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* ---------- 8. 统一键盘焦点环与减弱动效 ---------- */
+
+.zf-ctx-ring-trigger:focus-visible,
+.zf-btw-icon-trigger:focus-visible,
+.zf-ctx-compact-btn:focus-visible,
+.zf-rewind-option:focus-visible,
+.zf-staged-rewind-btn:focus-visible,
+.zf-btw-close-btn:focus-visible,
+.zf-btw-send-btn:focus-visible,
+.zf-tl-thinking-toggle-btn:focus-visible,
+.zf-tdiff-icon-btn:focus-visible,
+.zf-tdiff-turn-pill:focus-visible,
+.zf-tdiff-file-index-row:focus-visible,
+.zf-queue-mode-trigger:focus-visible,
+.zf-queue-mode-option:focus-visible,
+.zf-queue-inline-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--zf-focus-ring);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zf-ctx-ring-trigger,
+  .zf-btw-icon-trigger,
+  .zf-ctx-ring-arc,
+  .zf-ctx-bar-fill,
+  .zf-ctx-compact-input,
+  .zf-ctx-compact-btn,
+  .zf-rewind-option,
+  .zf-staged-rewind-btn,
+  .zf-btw-close-btn,
+  .zf-btw-input,
+  .zf-btw-send-btn,
+  .zf-tl-thinking-toggle-btn,
+  .zf-tdiff-icon-btn,
+  .zf-tdiff-turn-pill,
+  .zf-tdiff-file-index-row,
+  .zf-queue-mode-trigger,
+  .zf-queue-mode-option,
+  .zf-queue-inline-textarea,
+  .zf-queue-inline-btn {
+    transition: none;
+  }
+}

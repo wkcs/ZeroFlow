@@ -3,7 +3,7 @@
 //! 运行期热切 `set_model` / `set_thinking_level`、基于 `zf_contracts::command_safety` 的符号链接与 `.git` 写物理锁、
 //! `extension_ui_request` 双向实时审批与 `pi-subagents` 嵌套 Subagent 解析。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -17,10 +17,12 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use zf_contracts::command_safety::{is_path_within_workspace, touches_dot_git};
 use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, ContextUsageSnapshot, EnvPair, OptionPatch, OptionUpdateOutcome,
-    PermissionEnforcement, PermissionModeDescriptor, PermissionReply, PermissionReplyDecision,
-    PermissionRequestEvent, SessionHealth, SessionOpenSpec, TextChunkEvent, TokenUsage,
-    ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent, TurnRequest, TurnTerminalEvent,
+    AgentEvent, AttachmentItem, CompactionPhase, CompactionStatusEvent, ContextUsageSnapshot,
+    EnvPair, ForkRequest, ForkResult, OptionPatch, OptionUpdateOutcome, PermissionEnforcement,
+    PermissionModeDescriptor, PermissionReply, PermissionReplyDecision, PermissionRequestEvent,
+    QueueDeliveryMode, RewindRequest, RewindResult, SessionHealth, SessionOpenSpec,
+    SideQuestionRequest, SideQuestionResult, TextChunkEvent, TokenUsage, ToolFinishedEvent,
+    ToolPolicySpec, ToolStartedEvent, TurnDiffEvent, TurnRequest, TurnTerminalEvent,
     UserInputRequestEvent,
 };
 use zf_runtime_kit::acp_v3::{pump_event_receiver_to_typed_sender, EventHub};
@@ -237,10 +239,15 @@ pub fn validate_pi_tool_call(
     None
 }
 
+struct PendingRpcWaiter {
+    tx: oneshot::Sender<Result<Value, String>>,
+    skip_session_rebind: bool,
+}
+
 struct PendingRpcState {
     closed: bool,
     close_reason: Option<String>,
-    waiters: HashMap<String, oneshot::Sender<Result<Value, String>>>,
+    waiters: HashMap<String, PendingRpcWaiter>,
 }
 
 impl PendingRpcState {
@@ -255,26 +262,30 @@ impl PendingRpcState {
     fn close_and_drain(&mut self, reason: String) {
         self.closed = true;
         self.close_reason = Some(reason.clone());
-        for (_, tx) in self.waiters.drain() {
-            let _ = tx.send(Err(reason.clone()));
+        for (_, waiter) in self.waiters.drain() {
+            let _ = waiter.tx.send(Err(reason.clone()));
         }
     }
 }
 
-struct ActiveTurnState {
-    turn_id: String,
-    interrupted: bool,
-    force_killed: bool,
-    last_error: Option<String>,
+pub(crate) struct ActiveTurnState {
+    pub(crate) turn_id: String,
+    pub(crate) interrupted: bool,
+    pub(crate) force_killed: bool,
+    pub(crate) last_error: Option<String>,
+    pub(crate) checkpoint_recorded: bool,
+    pub(crate) is_compact_turn: bool,
 }
 
 impl ActiveTurnState {
-    fn new(turn_id: String) -> Self {
+    fn new(turn_id: String, is_compact_turn: bool) -> Self {
         Self {
             turn_id,
             interrupted: false,
             force_killed: false,
             last_error: None,
+            checkpoint_recorded: false,
+            is_compact_turn,
         }
     }
 }
@@ -301,7 +312,7 @@ enum TurnOutcome {
     },
 }
 
-struct PiWarmCore {
+pub(crate) struct PiWarmCore {
     workspace_root: PathBuf,
     tool_policy: ToolPolicySpec,
     mode_file_path: PathBuf,
@@ -312,12 +323,20 @@ struct PiWarmCore {
     next_turn_seq: AtomicU64,
     next_perm_seq: AtomicU64,
     next_input_seq: AtomicU64,
-    hub: Arc<EventHub>,
-    alive: AtomicBool,
-    busy: AtomicBool,
-    closing: AtomicBool,
+    pub(crate) hub: Arc<EventHub>,
+    pub(crate) alive: AtomicBool,
+    pub(crate) busy: AtomicBool,
+    pub(crate) finishing_turn: AtomicBool,
+    pub(crate) compacting: AtomicBool,
+    pub(crate) rewinding: AtomicBool,
+    pub(crate) closing: AtomicBool,
+    pub(crate) context_epoch: AtomicU64,
+    pub(crate) last_stats_refresh_epoch: AtomicU64,
+    pub(crate) known_context_window: AtomicU64,
+    pub(crate) supports_get_entries: AtomicBool,
+    recorded_checkpoints: std::sync::Mutex<HashSet<String>>,
     bound_session_id: std::sync::Mutex<Option<String>>,
-    active_turn: std::sync::Mutex<Option<ActiveTurnState>>,
+    pub(crate) active_turn: std::sync::Mutex<Option<ActiveTurnState>>,
     pending_permissions: Mutex<HashMap<String, PendingPermissionEntry>>,
     pending_user_inputs: Mutex<HashMap<String, PendingUserInputEntry>>,
     pending_permission_count: AtomicU32,
@@ -330,7 +349,72 @@ struct PiWarmCore {
     launch_guard: std::sync::Mutex<Option<PreparedPiLaunch>>,
 }
 
+/// 轮次收尾期守卫：确保 `finish_active_turn` 异步清理期间阻断新轮次/压缩/回退交错，并在退出或取消时原子复位 `finishing_turn` 与 `busy`。
+struct PiFinishingTurnGuard<'a> {
+    core: &'a PiWarmCore,
+    released: bool,
+}
+
+impl<'a> PiFinishingTurnGuard<'a> {
+    fn release_now(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let active = self
+            .core
+            .active_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.core.finishing_turn.store(false, Ordering::SeqCst);
+        if active.is_none()
+            && !self.core.compacting.load(Ordering::SeqCst)
+            && !self.core.rewinding.load(Ordering::SeqCst)
+        {
+            self.core.busy.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for PiFinishingTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
 impl PiWarmCore {
+    pub(crate) fn bump_context_epoch(&self) -> u64 {
+        self.context_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(crate) fn current_context_epoch(&self) -> u64 {
+        self.context_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn current_bound_session_id(&self) -> Option<String> {
+        self.bound_session_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn record_checkpoint_once(&self, checkpoint_id: &str) -> bool {
+        let trimmed = checkpoint_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.recorded_checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(trimmed.to_string())
+    }
+
+    pub(crate) fn clear_recorded_checkpoints(&self) {
+        self.recorded_checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
     fn current_turn_id(&self) -> String {
         self.active_turn
             .lock()
@@ -388,10 +472,20 @@ impl PiWarmCore {
         Ok(())
     }
 
-    async fn send_rpc_command(
+    pub(crate) async fn send_rpc_command(
+        &self,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.send_rpc_command_with_options(payload, timeout, false)
+            .await
+    }
+
+    pub(crate) async fn send_rpc_command_with_options(
         &self,
         mut payload: Value,
         timeout: Duration,
+        skip_session_rebind: bool,
     ) -> Result<Value, String> {
         let req_id = self.alloc_rpc_id();
         if let Some(obj) = payload.as_object_mut() {
@@ -406,7 +500,13 @@ impl PiWarmCore {
                     .unwrap_or_else(|| "Pi RPC 会话已关闭".into()));
             }
             let (tx, rx) = oneshot::channel();
-            pending.waiters.insert(req_id.clone(), tx);
+            pending.waiters.insert(
+                req_id.clone(),
+                PendingRpcWaiter {
+                    tx,
+                    skip_session_rebind,
+                },
+            );
             rx
         };
 
@@ -480,6 +580,7 @@ impl PiWarmCore {
                 (None, _) => false,
             };
             if matches {
+                self.finishing_turn.store(true, Ordering::SeqCst);
                 guard.take()
             } else {
                 None
@@ -487,6 +588,10 @@ impl PiWarmCore {
         };
         let Some(turn) = taken else {
             return;
+        };
+        let mut finishing_guard = PiFinishingTurnGuard {
+            core: self,
+            released: false,
         };
 
         self.withdraw_pending_interactions(Some(&turn.turn_id)).await;
@@ -522,8 +627,8 @@ impl PiWarmCore {
             self.hub.emit(ev);
         }
 
-        // 先置 busy=false 再发终态，保证调用方收到终态后 health_check 零竞态
-        self.busy.store(false, Ordering::SeqCst);
+        // 先在 active_turn 锁下原子复位 finishing_turn 并收敛 busy，保证调用方收到终态后 health_check 零竞态
+        finishing_guard.release_now();
 
         if let Some(err) = error_msg {
             self.hub.emit(AgentEvent::TurnFailed(TurnTerminalEvent {
@@ -619,7 +724,17 @@ async fn run_pi_stdout_loop(core: Arc<PiWarmCore>, stdout: tokio::process::Child
             "response" => {
                 let rid = v.get("id").and_then(Value::as_str).unwrap_or("");
                 let success = v.get("success").and_then(Value::as_bool).unwrap_or(false);
-                if success {
+                let waiter = if !rid.is_empty() {
+                    core.pending_rpc.lock().await.waiters.remove(rid)
+                } else {
+                    None
+                };
+                // 仅当存在匹配的未跳过重绑 waiter 且未被取消时才更新父会话绑定，
+                // 防止超时迟到且缺省 command 字段或被取消的 fork 响应污染父会话 ID
+                let allow_rebind = waiter.as_ref().is_some_and(|w| !w.skip_session_rebind)
+                    && v.get("command").and_then(Value::as_str) != Some("fork")
+                    && v.pointer("/data/cancelled") != Some(&Value::Bool(true));
+                if success && allow_rebind {
                     if let Some(sf) = v
                         .pointer("/data/sessionFile")
                         .or_else(|| v.pointer("/data/sessionId"))
@@ -629,20 +744,24 @@ async fn run_pi_stdout_loop(core: Arc<PiWarmCore>, stdout: tokio::process::Child
                         core.bind_session_id_if_changed(sf);
                     }
                 }
-                if !rid.is_empty() {
-                    if let Some(tx) = core.pending_rpc.lock().await.waiters.remove(rid) {
-                        if success {
-                            let data = v.get("data").cloned().unwrap_or(Value::Null);
-                            let _ = tx.send(Ok(data));
-                        } else {
-                            let err = v
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("Pi RPC 请求被拒绝")
-                                .to_string();
-                            let _ = tx.send(Err(err));
-                        }
+                if let Some(waiter) = waiter {
+                    if success {
+                        let data = v.get("data").cloned().unwrap_or(Value::Null);
+                        let _ = waiter.tx.send(Ok(data));
+                    } else {
+                        let err = v
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Pi RPC 请求被拒绝")
+                            .to_string();
+                        let _ = waiter.tx.send(Err(err));
                     }
+                }
+            }
+            "message_start" | "message_end" => {
+                if v.pointer("/message/role").and_then(Value::as_str) == Some("user") {
+                    let turn_id = core.current_turn_id();
+                    crate::native_ops::record_pi_checkpoint(&core, &v, &turn_id);
                 }
             }
             "message_update" => {
@@ -788,6 +907,7 @@ async fn run_pi_stdout_loop(core: Arc<PiWarmCore>, stdout: tokio::process::Child
                 }
             }
             "turn_end" => {
+                let turn_id = core.current_turn_id();
                 if let Some(u) = v.pointer("/message/usage") {
                     let input_tokens = u.get("input").and_then(Value::as_u64).unwrap_or(0);
                     let output_tokens = u.get("output").and_then(Value::as_u64).unwrap_or(0);
@@ -807,6 +927,7 @@ async fn run_pi_stdout_loop(core: Arc<PiWarmCore>, stdout: tokio::process::Child
                         .and_then(Value::as_u64)
                         .filter(|&w| w > 0)
                     {
+                        core.known_context_window.store(ctx_win, Ordering::SeqCst);
                         core.hub.emit(AgentEvent::ContextUsage(ContextUsageSnapshot {
                             used_tokens: input_tokens
                                 .saturating_add(output_tokens)
@@ -836,6 +957,27 @@ async fn run_pi_stdout_loop(core: Arc<PiWarmCore>, stdout: tokio::process::Child
                         }
                     }
                 }
+                let recorded_now = crate::native_ops::record_pi_checkpoint(&core, &v, &turn_id);
+                let has_cp = recorded_now
+                    || core
+                        .active_turn
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_some_and(|cur| cur.checkpoint_recorded);
+                let missing_cp_turn_id = (!has_cp && !turn_id.is_empty()).then_some(turn_id);
+                let stats_epoch = core.bump_context_epoch();
+                crate::native_ops::spawn_refresh_session_stats(
+                    Arc::clone(&core),
+                    stats_epoch,
+                    missing_cp_turn_id,
+                );
+            }
+            "auto_compaction_start" => {
+                crate::native_ops::handle_auto_compaction_start(&core, &v);
+            }
+            "auto_compaction_end" => {
+                crate::native_ops::handle_auto_compaction_end(&core, &v);
             }
             "auto_retry_start" => {
                 if let Some(cur) = core
@@ -1305,7 +1447,15 @@ impl PiWarmSession {
             hub,
             alive: AtomicBool::new(true),
             busy: AtomicBool::new(false),
+            finishing_turn: AtomicBool::new(false),
+            compacting: AtomicBool::new(false),
+            rewinding: AtomicBool::new(false),
             closing: AtomicBool::new(false),
+            context_epoch: AtomicU64::new(0),
+            last_stats_refresh_epoch: AtomicU64::new(0),
+            known_context_window: AtomicU64::new(0),
+            supports_get_entries: AtomicBool::new(true),
+            recorded_checkpoints: std::sync::Mutex::new(HashSet::new()),
             bound_session_id: std::sync::Mutex::new(None),
             active_turn: std::sync::Mutex::new(None),
             pending_permissions: Mutex::new(HashMap::new()),
@@ -1329,6 +1479,7 @@ impl PiWarmSession {
             .await
         {
             Ok(data) => {
+                crate::native_ops::record_known_context_window(&core, &data);
                 if let Some(sf) = data
                     .get("sessionFile")
                     .or_else(|| data.get("sessionId"))
@@ -1393,7 +1544,10 @@ impl PiWarmSession {
             .send_rpc_command(payload, Duration::from_secs(10))
             .await
         {
-            Ok(_) => Ok(OptionUpdateOutcome::AppliedLive),
+            Ok(data) => {
+                crate::native_ops::record_known_context_window(&self.core, &data);
+                Ok(OptionUpdateOutcome::AppliedLive)
+            }
             Err(err) => {
                 let lower = err.to_ascii_lowercase();
                 if lower.contains("unknown")
@@ -1443,7 +1597,12 @@ impl PiWarmSession {
             .unwrap_or_else(|e| e.into_inner());
         if active.as_ref().is_some_and(|cur| cur.turn_id == turn_id) {
             *active = None;
-            self.core.busy.store(false, Ordering::SeqCst);
+            if !self.core.finishing_turn.load(Ordering::SeqCst)
+                && !self.core.compacting.load(Ordering::SeqCst)
+                && !self.core.rewinding.load(Ordering::SeqCst)
+            {
+                self.core.busy.store(false, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -1466,6 +1625,11 @@ impl AgentSessionResource for PiWarmSession {
             return Ok(WitResult::Err("Pi 热会话已关闭".into()));
         }
 
+        let trimmed_prompt = turn.prompt.trim();
+        let is_compact = turn.attachments.is_empty()
+            && (trimmed_prompt.eq_ignore_ascii_case("/compact")
+                || trimmed_prompt.to_ascii_lowercase().starts_with("/compact "));
+
         // 先原子校验并占位 active_turn，绝不在 busy 拒绝路径上污染活跃会话选项
         let turn_id = format!(
             "pi-turn-{}",
@@ -1477,13 +1641,23 @@ impl AgentSessionResource for PiWarmSession {
                 .active_turn
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if active.is_some() {
+            if !self.core.alive.load(Ordering::SeqCst) || self.core.closing.load(Ordering::SeqCst) {
+                return Ok(WitResult::Err("Pi 热会话已关闭".into()));
+            }
+            if active.is_some() || self.core.finishing_turn.load(Ordering::SeqCst) {
                 return Ok(WitResult::Err(
                     "Pi 当前仍有进行中的轮次，请等待完成或先中断".into(),
                 ));
             }
-            *active = Some(ActiveTurnState::new(turn_id.clone()));
+            if self.core.compacting.load(Ordering::SeqCst) {
+                return Ok(WitResult::Err("Pi 当前正在执行上下文压缩，请等待完成".into()));
+            }
+            if self.core.rewinding.load(Ordering::SeqCst) {
+                return Ok(WitResult::Err("Pi 当前正在执行会话回退，请等待完成".into()));
+            }
+            *active = Some(ActiveTurnState::new(turn_id.clone(), is_compact));
             self.core.busy.store(true, Ordering::SeqCst);
+            self.core.bump_context_epoch();
         }
 
         // 按需热切单轮覆盖选项；任一覆盖失败时回滚轮次占位并返回错误
@@ -1569,13 +1743,8 @@ impl AgentSessionResource for PiWarmSession {
             .reset_for_new_turn();
         self.core.hub.emit(AgentEvent::TurnStarted(turn_id.clone()));
 
-        let trimmed = turn.prompt.trim();
-        let is_compact = turn.attachments.is_empty()
-            && (trimmed.eq_ignore_ascii_case("/compact")
-                || trimmed.to_ascii_lowercase().starts_with("/compact "));
-
         if is_compact {
-            let instructions = trimmed
+            let instructions = trimmed_prompt
                 .get("/compact".len()..)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
@@ -1583,17 +1752,38 @@ impl AgentSessionResource for PiWarmSession {
             if let Some(inst) = instructions {
                 cmd_obj["customInstructions"] = json!(inst);
             }
+            self.core
+                .hub
+                .emit(AgentEvent::CompactionStatus(CompactionStatusEvent {
+                    phase: CompactionPhase::Started,
+                    summary: None,
+                    error: None,
+                    pre_tokens: None,
+                    post_tokens: None,
+                }));
             match self
                 .core
                 .send_rpc_command(cmd_obj, Duration::from_secs(60))
                 .await
             {
-                Ok(_) => {
+                Ok(data) => {
+                    let (summary, pre_tokens, post_tokens) =
+                        crate::native_ops::extract_compaction_metrics(&data);
+                    self.core
+                        .hub
+                        .emit(AgentEvent::CompactionStatus(CompactionStatusEvent {
+                            phase: CompactionPhase::Completed,
+                            summary,
+                            error: None,
+                            pre_tokens,
+                            post_tokens,
+                        }));
                     self.core.hub.emit(AgentEvent::TextDelta(TextChunkEvent {
                         turn_id: turn_id.clone(),
                         subagent_id: None,
                         delta: "已完成 Pi 会话上下文压缩。\n".into(),
                     }));
+                    let post_epoch = self.core.bump_context_epoch();
                     self.core
                         .finish_active_turn(
                             Some(&turn_id),
@@ -1603,9 +1793,23 @@ impl AgentSessionResource for PiWarmSession {
                             },
                         )
                         .await;
+                    crate::native_ops::spawn_refresh_session_stats(
+                        Arc::clone(&self.core),
+                        post_epoch,
+                        None,
+                    );
                     return Ok(WitResult::Ok(turn_id));
                 }
                 Err(err) => {
+                    self.core
+                        .hub
+                        .emit(AgentEvent::CompactionStatus(CompactionStatusEvent {
+                            phase: CompactionPhase::Failed,
+                            summary: None,
+                            error: Some(err.clone()),
+                            pre_tokens: None,
+                            post_tokens: None,
+                        }));
                     self.core
                         .finish_active_turn(
                             Some(&turn_id),
@@ -1643,7 +1847,10 @@ impl AgentSessionResource for PiWarmSession {
             .send_rpc_command(cmd_obj, Duration::from_secs(20))
             .await
         {
-            Ok(_) => Ok(WitResult::Ok(turn_id)),
+            Ok(data) => {
+                crate::native_ops::record_pi_checkpoint(&self.core, &data, &turn_id);
+                Ok(WitResult::Ok(turn_id))
+            }
             Err(err) => {
                 self.core
                     .finish_active_turn(
@@ -1861,26 +2068,8 @@ impl AgentSessionResource for PiWarmSession {
         &self,
         instructions: Option<String>,
     ) -> zpf_sdk::Result<WitResult<(), String>> {
-        if !self.core.alive.load(Ordering::SeqCst) || self.core.closing.load(Ordering::SeqCst) {
-            return Ok(WitResult::Err("Pi 热会话已关闭".into()));
-        }
-        if self.core.busy.load(Ordering::SeqCst) {
-            return Ok(WitResult::Err("Pi 当前有进行中的轮次，暂不可执行压缩".into()));
-        }
-        let mut cmd_obj = json!({ "type": "compact" });
-        if let Some(inst) = instructions
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cmd_obj["customInstructions"] = json!(inst);
-        }
-        match self
-            .core
-            .send_rpc_command(cmd_obj, Duration::from_secs(60))
-            .await
-        {
-            Ok(_) => Ok(WitResult::Ok(())),
+        match crate::native_ops::compact_session(&self.core, instructions).await {
+            Ok(()) => Ok(WitResult::Ok(())),
             Err(err) => Ok(WitResult::Err(err)),
         }
     }
@@ -1889,6 +2078,65 @@ impl AgentSessionResource for PiWarmSession {
         Ok(WitResult::Err(
             "Pi CLI 不支持独立停止单个子代理，请使用 interrupt_turn 中止当前轮次".into(),
         ))
+    }
+
+    async fn fork(&self, req: ForkRequest) -> zpf_sdk::Result<WitResult<ForkResult, String>> {
+        match crate::native_ops::fork_session(&self.core, req).await {
+            Ok(res) => Ok(WitResult::Ok(res)),
+            Err(err) => Ok(WitResult::Err(err)),
+        }
+    }
+
+    async fn rewind(&self, req: RewindRequest) -> zpf_sdk::Result<WitResult<RewindResult, String>> {
+        match crate::native_ops::rewind_session(&self.core, req).await {
+            Ok(res) => Ok(WitResult::Ok(res)),
+            Err(err) => Ok(WitResult::Err(err)),
+        }
+    }
+
+    async fn enqueue_followup(
+        &self,
+        message: String,
+        attachments: Vec<AttachmentItem>,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        match crate::native_ops::enqueue_followup(&self.core, message, attachments).await {
+            Ok(()) => Ok(WitResult::Ok(())),
+            Err(err) => Ok(WitResult::Err(err)),
+        }
+    }
+
+    async fn configure_queue(
+        &self,
+        steering_mode: Option<QueueDeliveryMode>,
+        followup_mode: Option<QueueDeliveryMode>,
+        clear: bool,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        match crate::native_ops::configure_queue(&self.core, steering_mode, followup_mode, clear)
+            .await
+        {
+            Ok(()) => Ok(WitResult::Ok(())),
+            Err(err) => Ok(WitResult::Err(err)),
+        }
+    }
+
+    async fn set_auto_compaction(&self, enabled: bool) -> zpf_sdk::Result<WitResult<(), String>> {
+        match crate::native_ops::set_auto_compaction(&self.core, enabled).await {
+            Ok(()) => Ok(WitResult::Ok(())),
+            Err(err) => Ok(WitResult::Err(err)),
+        }
+    }
+
+    async fn ask_side_question(
+        &self,
+        _req: SideQuestionRequest,
+    ) -> zpf_sdk::Result<WitResult<SideQuestionResult, String>> {
+        Ok(WitResult::Err(
+            "Pi CLI 不支持独立原生支线问答 RPC，请通过编排层临时分叉（ephemeral-fork）执行".into(),
+        ))
+    }
+
+    async fn get_session_diff(&self) -> zpf_sdk::Result<WitResult<Option<TurnDiffEvent>, String>> {
+        Ok(WitResult::Err("Pi CLI 当前不支持原生会话 Diff 查询".into()))
     }
 
     async fn health_check(&self) -> zpf_sdk::Result<SessionHealth> {

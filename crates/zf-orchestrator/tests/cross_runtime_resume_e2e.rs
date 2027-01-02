@@ -15,12 +15,13 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AuthState, AuthStatus,
-    AgentEvent, AttachmentItem, EnvPair, HookCapabilities, ModelDescriptor, OptionPatch,
-    OptionUpdateOutcome, PermissionEnforcement, PermissionModeDescriptor, PermissionReply,
-    RuntimeCapability, RuntimeInfo, SessionHealth, SessionOpenSpec, SkillDeliveryMode,
+    AgentEvent, AttachmentItem, AuthState, AuthStatus, CheckpointRef, EnvPair, ForkRequest,
+    ForkResult, HookCapabilities, ModelDescriptor, OptionPatch, OptionUpdateOutcome,
+    PermissionEnforcement, PermissionModeDescriptor, PermissionReply, QueueDeliveryMode,
+    RewindRequest, RewindResult, RewindSupport, RuntimeCapability, RuntimeInfo, SessionHealth,
+    SessionOpenSpec, SideQuestionMode, SideQuestionRequest, SideQuestionResult, SkillDeliveryMode,
     SlashCommandDescriptor, SteeringMode, TextChunkEvent, TokenUsage, ToolFinishedEvent,
-    ToolStartedEvent, TransportMode, TurnRequest, TurnTerminalEvent,
+    ToolStartedEvent, TransportMode, TurnDiffEvent, TurnRequest, TurnTerminalEvent,
 };
 use zf_engine::{EngineIpcHandler, WorkflowEngine};
 use zf_host::{default_socket_endpoint, start_ipc_server, RunTokenSigner, ZeroFlowZpfHost};
@@ -43,10 +44,10 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^3.1"
+"zeroflow.runtime" = "^3.2"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@3.1.0"
+interface = "zeroflow.runtime/adapter@3.2.0"
 attributes = { runtime = "stub-a" }
 "#;
 
@@ -62,10 +63,10 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^3.1"
+"zeroflow.runtime" = "^3.2"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@3.1.0"
+interface = "zeroflow.runtime/adapter@3.2.0"
 attributes = { runtime = "stub-b" }
 "#;
 
@@ -81,10 +82,10 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^3.1"
+"zeroflow.runtime" = "^3.2"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@3.1.0"
+interface = "zeroflow.runtime/adapter@3.2.0"
 attributes = { runtime = "stub-c" }
 "#;
 
@@ -338,6 +339,14 @@ impl AgentSessionResource for RecordingStubSession {
                 StubAction::Succeed { session_id, reply } => {
                     *bound_slot.lock().unwrap() = Some(session_id.clone());
                     emit(AgentEvent::SessionBound(session_id));
+                    emit(AgentEvent::CheckpointRecorded(CheckpointRef {
+                        checkpoint_id: format!("cp-{runtime_id}-{tid}"),
+                        turn_id: tid.clone(),
+                        user_message_id: None,
+                        fingerprint: None,
+                        occurrence: None,
+                        includes_files: false,
+                    }));
                     emit(AgentEvent::TextDelta(TextChunkEvent {
                         turn_id: tid.clone(),
                         subagent_id: None,
@@ -363,6 +372,14 @@ impl AgentSessionResource for RecordingStubSession {
                 } => {
                     *bound_slot.lock().unwrap() = Some(session_id.clone());
                     emit(AgentEvent::SessionBound(session_id));
+                    emit(AgentEvent::CheckpointRecorded(CheckpointRef {
+                        checkpoint_id: format!("cp-{runtime_id}-{tid}"),
+                        turn_id: tid.clone(),
+                        user_message_id: None,
+                        fingerprint: None,
+                        occurrence: None,
+                        includes_files: false,
+                    }));
                     for (idx, (name, target, is_err, output)) in tools.iter().enumerate() {
                         let cid = format!("call-{}-{}", runtime_id, idx + 1);
                         emit(AgentEvent::ToolStarted(ToolStartedEvent {
@@ -534,6 +551,57 @@ impl AgentSessionResource for RecordingStubSession {
         Ok(WitResult::Ok(()))
     }
 
+    async fn fork(&self, _req: ForkRequest) -> Result<WitResult<ForkResult, String>> {
+        Ok(WitResult::Err("RecordingStubSession 当前不支持原生分叉".into()))
+    }
+
+    async fn rewind(&self, req: RewindRequest) -> Result<WitResult<RewindResult, String>> {
+        if req.revert_files {
+            return Ok(WitResult::Err(
+                "RecordingStubSession 仅支持回退会话历史（history-only）".into(),
+            ));
+        }
+        Ok(WitResult::Ok(RewindResult {
+            new_session_id: None,
+            files_reverted: false,
+            staged: false,
+            reverted_files: Vec::new(),
+            summary: None,
+        }))
+    }
+
+    async fn enqueue_followup(
+        &self,
+        _message: String,
+        _attachments: Vec<AttachmentItem>,
+    ) -> Result<WitResult<(), String>> {
+        Ok(WitResult::Err("RecordingStubSession 当前不支持原生跟进队列".into()))
+    }
+
+    async fn configure_queue(
+        &self,
+        _steering_mode: Option<QueueDeliveryMode>,
+        _followup_mode: Option<QueueDeliveryMode>,
+        _clear: bool,
+    ) -> Result<WitResult<(), String>> {
+        Ok(WitResult::Err("RecordingStubSession 当前不支持队列策略配置".into()))
+    }
+
+    async fn set_auto_compaction(&self, _enabled: bool) -> Result<WitResult<(), String>> {
+        Ok(WitResult::Err("RecordingStubSession 当前不支持自动压缩开关".into()))
+    }
+
+    async fn ask_side_question(
+        &self,
+        _req: SideQuestionRequest,
+    ) -> Result<WitResult<SideQuestionResult, String>> {
+        Ok(WitResult::Err("RecordingStubSession 当前不支持支线问答".into()))
+    }
+
+    async fn get_session_diff(&self) -> Result<WitResult<Option<TurnDiffEvent>, String>> {
+        Ok(WitResult::Err("RecordingStubSession 当前不支持会话 Diff".into()))
+    }
+
     async fn health_check(&self) -> Result<SessionHealth> {
         Ok(SessionHealth {
             alive: self.alive.load(Ordering::SeqCst),
@@ -612,6 +680,13 @@ impl Adapter for RecordingStubAdapter {
                     session_start: true,
                     pre_compact: true,
                 },
+                rewind: RewindSupport::HistoryOnly,
+                supports_staged_rewind: false,
+                side_question: SideQuestionMode::None,
+                supports_turn_diff: false,
+                supports_auto_compaction_toggle: false,
+                supports_native_followup_queue: false,
+                supports_queue_mode: false,
             },
             permission_modes: vec![PermissionModeDescriptor {
                 id: "default".into(),
@@ -785,6 +860,7 @@ fn stub_scan_json(model_id: &str, context_window: u32) -> String {
             "supports_tool_policy": true,
             "supports_reasoning_effort": false,
             "supports_compact": false,
+            "rewind": "history-only",
             "skill_delivery": "native-roots",
             "instructions_each_start": true,
             "hooks": {

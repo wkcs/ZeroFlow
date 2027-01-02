@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
     AuthState, AuthStatus, EnvPair, HookCapabilities, ModelDescriptor, PermissionEnforcement,
-    PermissionModeDescriptor, RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode,
-    SlashCommandDescriptor, SteeringMode, TransportMode,
+    PermissionModeDescriptor, RewindSupport, RuntimeCapability, RuntimeInfo, SessionOpenSpec,
+    SideQuestionMode, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode, TransportMode,
 };
 use zf_runtime_kit::acp::{probe_acp_catalog_with_cwd, probe_acp_commands};
 use zf_runtime_kit::acp_modes::resolve_acp_permission_modes_with_fallback;
 use zf_runtime_kit::acp_v3::{AcpWarmConfig, AcpWarmSession};
+use zf_runtime_kit::acp_v3_native::{extract_grok_tool_diff, AcpCompactPolicy, AcpDialectHooks};
 use zf_runtime_kit::auth_probe::{
     inspect_json_credentials, lookup_env_override, resolve_env_home, JsonCredentialPresence,
 };
@@ -56,7 +57,7 @@ pub fn grok_capabilities(
     RuntimeCapability {
         transport: TransportMode::Acp,
         supports_resume: true,
-        supports_fork: false,
+        supports_fork: true,
         supports_followup: true,
         steering: if supports_steering {
             SteeringMode::InjectLive
@@ -66,9 +67,9 @@ pub fn grok_capabilities(
         supports_mcp: true,
         supports_tool_policy: true,
         supports_reasoning_effort,
-        supports_compact: false,
+        supports_compact: true,
         supports_compact_instructions: false,
-        supports_context_usage: false,
+        supports_context_usage: true,
         supports_orthogonal_plan: false,
         supports_native_subagents: true,
         supports_stop_subagent: false,
@@ -83,6 +84,13 @@ pub fn grok_capabilities(
             session_start: true,
             pre_compact: true,
         },
+        rewind: RewindSupport::None,
+        supports_staged_rewind: false,
+        side_question: SideQuestionMode::EphemeralFork,
+        supports_turn_diff: true,
+        supports_auto_compaction_toggle: false,
+        supports_native_followup_queue: false,
+        supports_queue_mode: false,
     }
 }
 
@@ -625,6 +633,17 @@ impl Adapter for GrokBuildRuntimeImpl {
             launched_with_restart_only_mode: launched_always,
             effort_requires_restart_if_unsupported_live: true,
             resource_guard: Some(Box::new(prepared)),
+            dialect: AcpDialectHooks {
+                ignore_usage_during_compaction: false,
+                prompt_steers: false,
+                compact_via_slash: true,
+                compact_policy: AcpCompactPolicy::Always,
+                compact_supports_instructions: false,
+                fork_rpc_method: Some("x.ai/session/fork"),
+                rewind_via_agy_fork_meta: false,
+                extract_tool_diff: Some(extract_grok_tool_diff),
+                model_context_window_hint: None,
+            },
         };
 
         match AcpWarmSession::open(cfg).await {
@@ -1093,5 +1112,163 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert_eq!(unauth.auth.state, AuthState::Unauthenticated);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_native_v3_2_xai_fork_tool_diff_and_reject_rewind() {
+        use std::os::unix::fs::PermissionsExt;
+        use zf_contracts::zeroflow_runtime::types::{
+            AgentEvent, ForkRequest, RewindAction, RewindRequest,
+        };
+        use zpf_sdk::InvokeOpts;
+
+        let cap = grok_capabilities(true, false);
+        assert!(cap.supports_context_usage);
+        assert!(cap.supports_compact);
+        assert!(!cap.supports_compact_instructions);
+        assert!(cap.supports_fork);
+        assert!(cap.supports_turn_diff);
+        assert_eq!(cap.rewind, RewindSupport::None);
+        assert_eq!(cap.side_question, SideQuestionMode::EphemeralFork);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_grok = tmp.path().join("grok-native");
+        std::fs::write(
+            &fake_grok,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"grok-n1"}}), flush=True)
+    elif method == "x.ai/session/fork":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"grok-fork-99"}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"grok-n1",
+                "update":{
+                    "sessionUpdate":"tool_call_update",
+                    "toolCallId":"tc-1",
+                    "name":"Write",
+                    "kind":"edit",
+                    "status":"completed",
+                    "content":[{"type":"diff","path":"hello.txt","oldText":None,"newText":"hi\n"}]
+                }
+            }
+        }), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+    elif method in ("session/set_model", "session/set_config_option", "session/close"):
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let spec = SessionOpenSpec {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: tmp.path().join("stage-n").display().to_string(),
+            model: "default".into(),
+            reasoning_effort: None,
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
+            binary_path: Some(fake_grok.display().to_string()),
+            extra_args: vec![],
+            system_prompt: String::new(),
+            env: vec![],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+        };
+        let sess = match GrokBuildRuntimeImpl.open_session(spec).await.unwrap() {
+            WitResult::Ok(s) => s,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+        let mut rx = sess.events(InvokeOpts::default()).await.unwrap();
+        let tid = match sess
+            .start_turn(
+                TurnRequest {
+                    prompt: "create file".into(),
+                    attachments: vec![],
+                    model_override: None,
+                    reasoning_effort_override: None,
+                    permission_mode_override: None,
+                    interaction_mode_override: None,
+                    extra_options_override: vec![],
+                    system_note: None,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+        let mut saw_diff = false;
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            match ev {
+                AgentEvent::TurnDiff(td) => {
+                    assert_eq!(td.files[0].status, "added");
+                    assert_eq!(td.files[0].path, "hello.txt");
+                    saw_diff = true;
+                }
+                AgentEvent::TurnCompleted(done) if done.turn_id == tid => break,
+                AgentEvent::TurnFailed(f) => panic!("{:?}", f.error),
+                _ => {}
+            }
+        }
+        assert!(saw_diff, "Grok 必须发射 TurnDiff");
+        let cached = sess.get_session_diff(InvokeOpts::default()).await.unwrap();
+        assert!(matches!(cached, WitResult::Ok(Some(ref d)) if d.files.len() == 1));
+
+        let forked = sess
+            .fork(
+                ForkRequest {
+                    at_checkpoint: None,
+                    ephemeral: false,
+                    model_override: None,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(forked, WitResult::Ok(ref r) if r.session_id == "grok-fork-99"));
+
+        let rew = sess
+            .rewind(
+                RewindRequest {
+                    action: RewindAction::Apply,
+                    checkpoint: None,
+                    revert_files: false,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(rew, WitResult::Err(_)), "Grok rewind=None 必须返回 Err");
+
+        let _ = sess.close(InvokeOpts::default()).await.unwrap();
     }
 }

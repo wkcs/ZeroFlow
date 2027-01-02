@@ -10,8 +10,8 @@ description = "提供 DeepSeek Harness (dsh) ACP 适配能力（需本机安装 
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^3.1"
+"zeroflow.runtime" = "^3.2"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@3.1.0"
+interface = "zeroflow.runtime/adapter@3.2.0"
 attributes = { runtime = "dsh", display_name = "DeepSeek Harness (dsh)" }

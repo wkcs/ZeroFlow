@@ -70,6 +70,7 @@ const TRANSPORT_LABELS: Record<RuntimeCapability["transport"], string> = {
   "app-server": "app-server",
   acp: "ACP",
   "one-shot-cli": "CLI",
+  "loopback-http": "loopback-http",
 };
 
 /** Skill 挂载方式展示文案映射 */

@@ -155,20 +155,25 @@ nodes:
     assert!(sub_logs.iter().any(|l| l.role == "tool_call"));
     assert!(sub_logs.iter().any(|l| l.role == "assistant"));
 
-    // 校验编排会话退回功能（清除该消息及之后历史 + 清空 orchestrator_session_id）
+    // 校验 Phase 3A 能力强校验：stub 运行时声明 rewind=none，退回入口必须诚实拒绝且绝不伪造删除本地历史
     let orch_logs = store
         .list_transcript_items(flow_id, Some("orchestrator"), None)
         .unwrap();
     assert_eq!(orch_logs.len(), 2);
-    let deleted = orch
+    let revert_res = orch
         .revert_orchestrator_turn(flow_id, orch_logs[0].id)
-        .await
-        .unwrap();
-    assert_eq!(deleted, 2);
-    assert!(store
-        .list_transcript_items(flow_id, Some("orchestrator"), None)
-        .unwrap()
-        .is_empty());
+        .await;
+    assert!(
+        revert_res.is_err(),
+        "stub 运行时 rewind=none 时必须拒绝回退，不得降级为假删除"
+    );
+    assert_eq!(
+        store
+            .list_transcript_items(flow_id, Some("orchestrator"), None)
+            .unwrap()
+            .len(),
+        2
+    );
 
     ipc_srv.shutdown();
     if let Ok(host) = Arc::try_unwrap(zpf_host) {

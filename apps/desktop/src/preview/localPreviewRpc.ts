@@ -28,12 +28,15 @@ import {
   NotificationChannelInput,
   PermissionReplyDecision,
   PlaybookExportRequest,
+  QueueDeliveryMode,
   RenderPluginUiInput,
   ResiliencePolicy,
+  RewindAction,
   RuntimeConfigInput,
   SavePluginConfigInput,
   SaveSharedSkillInput,
   SharedMcpInput,
+  SideQuestionTurn,
   TimeTravelForkRequest,
   UiSlotKind,
   UpdateFlowRuntimeOptionsInput,
@@ -151,6 +154,75 @@ export const localPreviewRpcDelegate: LocalRpcDelegate = async (method, params) 
       return mockBackend.stopSubagent(
         String(params.flow_id ?? ""),
         String(params.subagent_id ?? "")
+      );
+    case "get_flow_runtime_v3_state":
+      return mockBackend.getFlowRuntimeV3State(String(params.flow_id ?? ""));
+    case "compact_orchestrator_session":
+      return mockBackend.compactOrchestratorSession(
+        String(params.flow_id ?? ""),
+        typeof params.instructions === "string" ? params.instructions : null
+      );
+    case "set_orchestrator_auto_compaction":
+      return mockBackend.setOrchestratorAutoCompaction(
+        String(params.flow_id ?? ""),
+        Boolean(params.enabled)
+      );
+    case "rewind_orchestrator_turn_v3":
+      return mockBackend.rewindOrchestratorTurnV3(
+        String(params.flow_id ?? ""),
+        Number(params.target_transcript_id ?? params.transcript_item_id ?? 0),
+        Boolean(params.revert_files),
+        (typeof params.action === "string" ? params.action : "apply") as RewindAction
+      );
+    case "ask_side_question":
+      return mockBackend.askSideQuestion(
+        String(params.flow_id ?? ""),
+        String(params.question ?? ""),
+        Array.isArray(params.history) ? (params.history as SideQuestionTurn[]) : []
+      );
+    case "enqueue_native_followup":
+      return mockBackend.enqueueNativeFollowup(
+        String(params.flow_id ?? ""),
+        String(params.message ?? ""),
+        Array.isArray(params.attachments) ? (params.attachments as ChatAttachmentUpload[]) : []
+      );
+    case "configure_native_queue":
+      return mockBackend.configureNativeQueue(
+        String(params.flow_id ?? ""),
+        typeof params.steering_mode === "string"
+          ? (params.steering_mode as QueueDeliveryMode)
+          : null,
+        typeof params.followup_mode === "string"
+          ? (params.followup_mode as QueueDeliveryMode)
+          : null,
+        Boolean(params.clear)
+      );
+    case "get_session_turn_diffs":
+      return mockBackend.getSessionTurnDiffs(String(params.flow_id ?? ""));
+    case "revert_orchestrator_turn":
+      return mockBackend.revertOrchestratorTurn(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? ""),
+        Number(params.transcript_item_id ?? 0)
+      );
+    case "clear_orchestrator_session":
+      return mockBackend.clearOrchestratorSession(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? "")
+      );
+    case "fork_orchestrator_turn":
+      return mockBackend.forkOrchestratorTurn(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? ""),
+        Number(params.transcript_item_id ?? 0),
+        typeof params.new_title === "string" ? params.new_title : null
+      );
+    case "send_orchestrator_followup":
+      return mockBackend.sendOrchestratorFollowup(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? ""),
+        String(params.message ?? ""),
+        Array.isArray(params.attachments) ? (params.attachments as ChatAttachmentUpload[]) : []
       );
     case "list_transcripts":
       return mockBackend.listTranscripts(

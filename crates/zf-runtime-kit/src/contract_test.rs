@@ -7,10 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use zf_contracts::zeroflow_runtime::adapter::Adapter;
+use zf_contracts::zeroflow_runtime::adapter::{Adapter, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, OptionPatch, OptionUpdateOutcome, PermissionReply, PermissionReplyDecision,
-    SessionOpenSpec, SubagentStatus, TurnRequest,
+    AgentEvent, CheckpointRef, ForkRequest, OptionPatch, OptionUpdateOutcome, PermissionReply,
+    PermissionReplyDecision, QueueDeliveryMode, RewindAction, RewindRequest, RewindSupport,
+    RuntimeCapability, SessionOpenSpec, SideQuestionMode, SideQuestionRequest, SteeringMode,
+    SubagentStatus, TurnRequest,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedReceiver;
@@ -207,6 +209,174 @@ pub async fn assert_warm_session_reuses_process<A: Adapter>(
     Ok(())
 }
 
+/// 校验 `zeroflow:runtime@3.2.0` 能力位内部一致性，禁止虚标能力。
+pub fn validate_runtime_v3_2_capabilities(caps: &RuntimeCapability) -> Result<()> {
+    if caps.supports_stop_subagent && !caps.supports_native_subagents {
+        bail!("能力虚标: supports_stop_subagent=true 但 supports_native_subagents=false");
+    }
+    if caps.supports_compact_instructions && !caps.supports_compact {
+        bail!("能力虚标: supports_compact_instructions=true 但 supports_compact=false");
+    }
+    if caps.supports_staged_rewind && caps.rewind == RewindSupport::None {
+        bail!("能力虚标: supports_staged_rewind=true 但 rewind=none");
+    }
+    if caps.side_question == SideQuestionMode::EphemeralFork && !caps.supports_fork {
+        bail!("能力虚标: side_question=ephemeral-fork 但 supports_fork=false");
+    }
+    if caps.supports_queue_mode
+        && !caps.supports_native_followup_queue
+        && caps.steering == SteeringMode::None
+    {
+        bail!(
+            "能力虚标: supports_queue_mode=true 但 supports_native_followup_queue=false 且 steering=none"
+        );
+    }
+    Ok(())
+}
+
+fn assert_unsupported_wit_err<T>(
+    res: zpf_sdk::Result<WitResult<T, String>>,
+    label: &str,
+) -> Result<()> {
+    match res.with_context(|| format!("{label} RPC 调用失败"))? {
+        WitResult::Ok(_) => bail!("{label} 在能力未声明时不得静默返回 Ok"),
+        WitResult::Err(msg) if msg.trim().is_empty() => {
+            bail!("{label} 返回了空错误信息，必须返回明确不支持原因")
+        }
+        WitResult::Err(_) => Ok(()),
+    }
+}
+
+/// 校验能力未声明或仅支持历史回滚时，调用对应 3.2.0 方法必须返回非空 `Err`，不得静默成功。
+pub async fn assert_unsupported_v3_2_methods_return_err(
+    caps: &RuntimeCapability,
+    session: &AgentSession,
+) -> Result<()> {
+    let dummy_checkpoint = CheckpointRef {
+        checkpoint_id: "contract-probe-cp".into(),
+        turn_id: "contract-probe-turn".into(),
+        user_message_id: None,
+        fingerprint: None,
+        occurrence: None,
+        includes_files: false,
+    };
+
+    if !caps.supports_fork {
+        assert_unsupported_wit_err(
+            session
+                .fork(
+                    ForkRequest {
+                        at_checkpoint: None,
+                        ephemeral: false,
+                        model_override: None,
+                    },
+                    InvokeOpts::default(),
+                )
+                .await,
+            "v3_2.fork(unsupported)",
+        )?;
+    }
+    if caps.rewind == RewindSupport::None {
+        assert_unsupported_wit_err(
+            session
+                .rewind(
+                    RewindRequest {
+                        action: RewindAction::Apply,
+                        checkpoint: Some(dummy_checkpoint.clone()),
+                        revert_files: false,
+                    },
+                    InvokeOpts::default(),
+                )
+                .await,
+            "v3_2.rewind(none)",
+        )?;
+    }
+    if caps.rewind == RewindSupport::HistoryOnly {
+        assert_unsupported_wit_err(
+            session
+                .rewind(
+                    RewindRequest {
+                        action: RewindAction::Apply,
+                        checkpoint: Some(dummy_checkpoint.clone()),
+                        revert_files: true,
+                    },
+                    InvokeOpts::default(),
+                )
+                .await,
+            "v3_2.rewind(history_only_revert_files)",
+        )?;
+    }
+    if !caps.supports_staged_rewind {
+        assert_unsupported_wit_err(
+            session
+                .rewind(
+                    RewindRequest {
+                        action: RewindAction::Stage,
+                        checkpoint: Some(dummy_checkpoint),
+                        revert_files: false,
+                    },
+                    InvokeOpts::default(),
+                )
+                .await,
+            "v3_2.rewind(staged_unsupported)",
+        )?;
+    }
+    if !caps.supports_native_followup_queue {
+        assert_unsupported_wit_err(
+            session
+                .enqueue_followup(
+                    "contract-probe".into(),
+                    Vec::new(),
+                    InvokeOpts::default(),
+                )
+                .await,
+            "v3_2.enqueue_followup(unsupported)",
+        )?;
+    }
+    if !caps.supports_queue_mode {
+        assert_unsupported_wit_err(
+            session
+                .configure_queue(
+                    Some(QueueDeliveryMode::All),
+                    None,
+                    false,
+                    InvokeOpts::default(),
+                )
+                .await,
+            "v3_2.configure_queue(unsupported)",
+        )?;
+    }
+    if !caps.supports_auto_compaction_toggle {
+        assert_unsupported_wit_err(
+            session
+                .set_auto_compaction(false, InvokeOpts::default())
+                .await,
+            "v3_2.set_auto_compaction(unsupported)",
+        )?;
+    }
+    if caps.side_question == SideQuestionMode::None {
+        assert_unsupported_wit_err(
+            session
+                .ask_side_question(
+                    SideQuestionRequest {
+                        question: "contract-probe".into(),
+                        history: Vec::new(),
+                    },
+                    InvokeOpts::default(),
+                )
+                .await,
+            "v3_2.ask_side_question(unsupported)",
+        )?;
+    }
+    if !caps.supports_turn_diff {
+        assert_unsupported_wit_err(
+            session.get_session_diff(InvokeOpts::default()).await,
+            "v3_2.get_session_diff(unsupported)",
+        )?;
+    }
+    Ok(())
+}
+
 /// 校验 2：原生权限模式声明合法性及 `update_options` 返回契约。
 pub async fn assert_permission_mode_and_option_update<A: Adapter>(
     adapter: &A,
@@ -217,12 +387,7 @@ pub async fn assert_permission_mode_and_option_update<A: Adapter>(
         .await
         .context("permission_and_options.probe 失败")?;
 
-    if info.capabilities.supports_stop_subagent && !info.capabilities.supports_native_subagents {
-        bail!("能力虚标: supports_stop_subagent=true 但 supports_native_subagents=false");
-    }
-    if info.capabilities.supports_compact_instructions && !info.capabilities.supports_compact {
-        bail!("能力虚标: supports_compact_instructions=true 但 supports_compact=false");
-    }
+    validate_runtime_v3_2_capabilities(&info.capabilities)?;
 
     let mut seen_ids = BTreeSet::new();
     for mode in &info.permission_modes {
@@ -261,6 +426,7 @@ pub async fn assert_permission_mode_and_option_update<A: Adapter>(
         adapter.open_session(fixture.open_spec.clone()).await,
         "permission_and_options.open_session",
     )?;
+    assert_unsupported_v3_2_methods_return_err(&info.capabilities, &session).await?;
     let outcome = unwrap_wit(
         session
             .update_options(fixture.option_patch.clone(), InvokeOpts::default())
@@ -661,11 +827,13 @@ mod tests {
     use tokio::sync::{mpsc, oneshot, Mutex};
     use zf_contracts::zeroflow_runtime::adapter::{AgentSession, AgentSessionResource};
     use zf_contracts::zeroflow_runtime::types::{
-        AuthState, AuthStatus, EnvPair, HookCapabilities, InteractionMode, PermissionEnforcement,
-        PermissionModeDescriptor, PermissionRequestEvent, RuntimeCapability, RuntimeInfo,
-        SessionHealth, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode,
-        SubagentFinishedEvent, SubagentStartedEvent, SubagentUpdatedEvent, TextChunkEvent,
-        ToolPolicySpec, TransportMode, TurnTerminalEvent,
+        AttachmentItem, AuthState, AuthStatus, EnvPair, ForkRequest, ForkResult, HookCapabilities,
+        InteractionMode, PermissionEnforcement, PermissionModeDescriptor, PermissionRequestEvent,
+        QueueDeliveryMode, RewindRequest, RewindResult, RewindSupport, RuntimeCapability,
+        RuntimeInfo, SessionHealth, SideQuestionMode, SideQuestionRequest, SideQuestionResult,
+        SkillDeliveryMode, SlashCommandDescriptor, SteeringMode, SubagentFinishedEvent,
+        SubagentStartedEvent, SubagentUpdatedEvent, TextChunkEvent, ToolPolicySpec, TransportMode,
+        TurnDiffEvent, TurnTerminalEvent,
     };
     use zpf_sdk::contract::TypedSender;
 
@@ -683,6 +851,11 @@ mod tests {
         turn_completed_not_interrupted: bool,
         emit_bad_provisional_id: bool,
         support_stop_subagent: bool,
+        inflated_staged_rewind: bool,
+        inflated_ephemeral_side_question: bool,
+        inflated_queue_mode: bool,
+        history_only_allows_revert_files: bool,
+        unsupported_fork_returns_ok: bool,
     }
 
     struct FakeSession {
@@ -1070,6 +1243,72 @@ mod tests {
             }
         }
 
+        async fn fork(
+            &self,
+            _req: ForkRequest,
+        ) -> zpf_sdk::Result<WitResult<ForkResult, String>> {
+            if self.faults.unsupported_fork_returns_ok {
+                return Ok(WitResult::Ok(ForkResult {
+                    session_id: "fake-fork".into(),
+                    ephemeral: false,
+                }));
+            }
+            Ok(WitResult::Err("FakeSession 当前不支持原生分叉".into()))
+        }
+
+        async fn rewind(
+            &self,
+            req: RewindRequest,
+        ) -> zpf_sdk::Result<WitResult<RewindResult, String>> {
+            if self.faults.history_only_allows_revert_files && req.revert_files {
+                return Ok(WitResult::Ok(RewindResult {
+                    new_session_id: None,
+                    files_reverted: true,
+                    staged: false,
+                    reverted_files: vec![],
+                    summary: None,
+                }));
+            }
+            Ok(WitResult::Err("FakeSession 当前不支持原生回退".into()))
+        }
+
+        async fn enqueue_followup(
+            &self,
+            _message: String,
+            _attachments: Vec<AttachmentItem>,
+        ) -> zpf_sdk::Result<WitResult<(), String>> {
+            Ok(WitResult::Err("FakeSession 当前不支持原生跟进队列".into()))
+        }
+
+        async fn configure_queue(
+            &self,
+            _steering_mode: Option<QueueDeliveryMode>,
+            _followup_mode: Option<QueueDeliveryMode>,
+            _clear: bool,
+        ) -> zpf_sdk::Result<WitResult<(), String>> {
+            Ok(WitResult::Err("FakeSession 当前不支持原生队列策略配置".into()))
+        }
+
+        async fn set_auto_compaction(
+            &self,
+            _enabled: bool,
+        ) -> zpf_sdk::Result<WitResult<(), String>> {
+            Ok(WitResult::Err("FakeSession 当前不支持自动压缩开关".into()))
+        }
+
+        async fn ask_side_question(
+            &self,
+            _req: SideQuestionRequest,
+        ) -> zpf_sdk::Result<WitResult<SideQuestionResult, String>> {
+            Ok(WitResult::Err("FakeSession 当前不支持原生支线问答".into()))
+        }
+
+        async fn get_session_diff(
+            &self,
+        ) -> zpf_sdk::Result<WitResult<Option<TurnDiffEvent>, String>> {
+            Ok(WitResult::Err("FakeSession 当前不支持原生会话 Diff".into()))
+        }
+
         async fn health_check(&self) -> zpf_sdk::Result<SessionHealth> {
             Ok(SessionHealth {
                 alive: self.alive.load(Ordering::SeqCst),
@@ -1129,7 +1368,11 @@ mod tests {
                     supports_resume: true,
                     supports_fork: false,
                     supports_followup: true,
-                    steering: SteeringMode::InjectLive,
+                    steering: if self.faults.inflated_queue_mode {
+                        SteeringMode::None
+                    } else {
+                        SteeringMode::InjectLive
+                    },
                     supports_mcp: true,
                     supports_tool_policy: true,
                     supports_reasoning_effort: true,
@@ -1150,6 +1393,21 @@ mod tests {
                         session_start: true,
                         pre_compact: true,
                     },
+                    rewind: if self.faults.history_only_allows_revert_files {
+                        RewindSupport::HistoryOnly
+                    } else {
+                        RewindSupport::None
+                    },
+                    supports_staged_rewind: self.faults.inflated_staged_rewind,
+                    side_question: if self.faults.inflated_ephemeral_side_question {
+                        SideQuestionMode::EphemeralFork
+                    } else {
+                        SideQuestionMode::None
+                    },
+                    supports_turn_diff: false,
+                    supports_auto_compaction_toggle: false,
+                    supports_native_followup_queue: false,
+                    supports_queue_mode: self.faults.inflated_queue_mode,
                 },
                 permission_modes: vec![
                     PermissionModeDescriptor {
@@ -1400,5 +1658,75 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("parent_subagent_id"));
+    }
+
+    #[tokio::test]
+    async fn v3_2_capability_invariants_and_unsupported_method_guards_reject_violations() {
+        let fixture = sample_fixture();
+
+        // 1. supports_staged_rewind=true 但 rewind=None
+        let bad_staged = FakeAdapter::new(FaultConfig {
+            inflated_staged_rewind: true,
+            ..Default::default()
+        });
+        let err = assert_permission_mode_and_option_update(&bad_staged, &fixture)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("supports_staged_rewind"),
+            "预期拦截 supports_staged_rewind 虚标，实际: {err}"
+        );
+
+        // 2. side_question=EphemeralFork 但 supports_fork=false
+        let bad_side_q = FakeAdapter::new(FaultConfig {
+            inflated_ephemeral_side_question: true,
+            ..Default::default()
+        });
+        let err = assert_permission_mode_and_option_update(&bad_side_q, &fixture)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("side_question"),
+            "预期拦截 side_question=ephemeral-fork 但 supports_fork=false，实际: {err}"
+        );
+
+        // 3. supports_queue_mode=true 但无队列也无 steering
+        let bad_queue = FakeAdapter::new(FaultConfig {
+            inflated_queue_mode: true,
+            ..Default::default()
+        });
+        let err = assert_permission_mode_and_option_update(&bad_queue, &fixture)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("supports_queue_mode"),
+            "预期拦截 supports_queue_mode 虚标，实际: {err}"
+        );
+
+        // 4. 不支持 fork 时 fork() 静默返回 Ok 必须被拦截
+        let silent_fork = FakeAdapter::new(FaultConfig {
+            unsupported_fork_returns_ok: true,
+            ..Default::default()
+        });
+        let err = assert_permission_mode_and_option_update(&silent_fork, &fixture)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("fork"),
+            "预期拦截不支持 fork 却静默返回 Ok，实际: {err}"
+        );
+
+        // 5. rewind=HistoryOnly 时传 revert_files=true 必须返回 Err，不得静默成功
+        let bad_history_rewind = FakeAdapter::new(FaultConfig {
+            history_only_allows_revert_files: true,
+            ..Default::default()
+        });
+        let err = assert_permission_mode_and_option_update(&bad_history_rewind, &fixture)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("revert_files"),
+            "预期拦截 HistoryOnly 接受 revert_files=true，实际: {err}"
+        );
     }
 }

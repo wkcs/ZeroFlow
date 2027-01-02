@@ -7,6 +7,7 @@ import {
 } from "../platform";
 import { isPlainChatFlow, PLAIN_CHAT_WORKFLOW_ID } from "../utils/plainChat";
 import { mockHostBackend } from "./mockHostBackend";
+import { createMockRuntimeV3Ops } from "./mockRuntimeV3";
 import {
   createMockRuntimeV3Methods,
   createV3DemoApprovals,
@@ -4457,107 +4458,7 @@ export const mockBackend = {
   },
 
   ...createMockRuntimeV3Methods(state, emitMockBackendEvent),
-
-  revertOrchestratorTurn: async (_ws: string, flowId: string, transcriptItemId: number): Promise<number> => {
-    const isRuntimeSwitchItem = (t: TranscriptItemRecord): boolean => {
-      if (!t.metadata_json || t.metadata_json === "{}") return false;
-      try {
-        const meta = JSON.parse(t.metadata_json) as { runtime_switch?: unknown };
-        return meta.runtime_switch !== null && meta.runtime_switch !== undefined;
-      } catch {
-        return false;
-      }
-    };
-    const prior = state.transcripts
-      .filter((t) => t.flow_id === flowId && t.channel === "orchestrator" && t.id < transcriptItemId)
-      .sort((a, b) => a.id - b.id);
-    // 紧邻回退目标之前的连续运行时切换分割线属于被回退的回合，随之一并移除
-    let deleteFromId = transcriptItemId;
-    for (let i = prior.length - 1; i >= 0; i--) {
-      if (!isRuntimeSwitchItem(prior[i])) break;
-      deleteFromId = prior[i].id;
-    }
-    const before = state.transcripts.length;
-    state.transcripts = state.transcripts.filter(
-      (t) => !(t.flow_id === flowId && t.channel === "orchestrator" && t.id >= deleteFromId)
-    );
-    return before - state.transcripts.length;
-  },
-
-  forkOrchestratorTurn: async (
-    ws: string,
-    flowId: string,
-    transcriptItemId: number
-  ): Promise<FlowRecord> => {
-    const src = state.flows.find((f) => f.flow_id === flowId);
-    if (!src) throw new Error(`工作流 ${flowId} 不存在`);
-    const now = new Date().toISOString();
-    const newFlowId = `${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-br-${Math.random()
-      .toString(36)
-      .slice(2, 6)}`;
-    let inputs: Record<string, unknown> = {};
-    try {
-      const parsed = JSON.parse(src.inputs_json);
-      if (parsed && typeof parsed === "object") inputs = { ...parsed };
-    } catch {
-      inputs = {};
-    }
-    inputs.forked_from_flow_id = flowId;
-    inputs.forked_from_turn_id = transcriptItemId;
-    let labeled = false;
-    for (const k of ["user_request", "requirement", "bug_report"]) {
-      const v = inputs[k];
-      if (typeof v === "string" && v.trim()) {
-        inputs[k] = v.trim().endsWith("(分支)") ? v.trim() : `${v.trim()} (分支)`;
-        labeled = true;
-        break;
-      }
-    }
-    if (!labeled) {
-      inputs.user_request = `${src.workflow_name} (分支)`;
-    }
-
-    const forked: FlowRecord = {
-      ...src,
-      flow_id: newFlowId,
-      workspace_id: ws || src.workspace_id,
-      status: "running",
-      inputs_json: JSON.stringify(inputs),
-      session_title: null,
-      orchestrator_session_id: null,
-      created_at: now,
-      updated_at: now,
-    };
-    state.flows.unshift(forked);
-
-    const srcMsgs = state.transcripts.filter(
-      (t) => t.flow_id === flowId && t.channel === "orchestrator" && t.id <= transcriptItemId
-    );
-    let nextId = state.transcripts.reduce((m, t) => Math.max(m, t.id), 0) + 1;
-    for (const item of srcMsgs) {
-      try {
-        const meta = JSON.parse(item.metadata_json) as {
-          attachments?: Array<{ relative_path?: string }>;
-        };
-        for (const att of meta.attachments ?? []) {
-          if (att.relative_path) {
-            const orig = mockChatAttachmentStore.get(`${flowId}:${att.relative_path}`);
-            if (orig) {
-              mockChatAttachmentStore.set(`${newFlowId}:${att.relative_path}`, { ...orig });
-            }
-          }
-        }
-      } catch {
-        // ignore invalid metadata
-      }
-      state.transcripts.push({
-        ...item,
-        id: nextId++,
-        flow_id: newFlowId,
-      });
-    }
-    return { ...forked };
-  },
+  ...createMockRuntimeV3Ops(state, mockChatAttachmentStore, emitMockBackendEvent),
 
   sendOrchestratorFollowup: async (
     _ws: string,

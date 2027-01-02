@@ -17,8 +17,8 @@ use tokio::sync::broadcast;
 use zf_contracts::zeroflow_runtime::types::{
     AuthState, ModelDescriptor, OptionChoice, OptionConflict, OptionDescriptor, OptionKind,
     OptionRole, OptionUpdateOutcome, OptionValue, PermissionEnforcement, PermissionModeDescriptor,
-    PermissionReplyDecision, RuntimeCapability, RuntimeInfo, SkillDeliveryMode,
-    SlashCommandDescriptor, SteeringMode, TransportMode,
+    PermissionReplyDecision, RewindSupport, RuntimeCapability, RuntimeInfo, SideQuestionMode,
+    SkillDeliveryMode, SlashCommandDescriptor, SteeringMode, TransportMode,
 };
 use zf_orchestrator::{FlowRuntimeOptionsPatch, FlowRuntimeOptionsResult, ResolvedBatch};
 use zf_runtime_kit::command_scan::merge_slash_commands;
@@ -110,6 +110,14 @@ where
 }
 
 fn default_steering_none() -> String {
+    "none".to_string()
+}
+
+fn default_rewind_none() -> String {
+    "none".to_string()
+}
+
+fn default_side_question_none() -> String {
     "none".to_string()
 }
 
@@ -302,6 +310,22 @@ pub struct RuntimeCapabilityDto {
     pub instructions_each_start: bool,
     #[serde(default)]
     pub hooks: HookCapabilitiesDto,
+    /// `"none"` | `"history-only"` | `"history-and-files"`
+    #[serde(default = "default_rewind_none")]
+    pub rewind: String,
+    #[serde(default, alias = "supports-staged-rewind")]
+    pub supports_staged_rewind: bool,
+    /// `"none"` | `"native"` | `"ephemeral-fork"`
+    #[serde(default = "default_side_question_none", alias = "side-question")]
+    pub side_question: String,
+    #[serde(default, alias = "supports-turn-diff")]
+    pub supports_turn_diff: bool,
+    #[serde(default, alias = "supports-auto-compaction-toggle")]
+    pub supports_auto_compaction_toggle: bool,
+    #[serde(default, alias = "supports-native-followup-queue")]
+    pub supports_native_followup_queue: bool,
+    #[serde(default, alias = "supports-queue-mode")]
+    pub supports_queue_mode: bool,
 }
 
 impl From<RuntimeCapability> for RuntimeCapabilityDto {
@@ -311,6 +335,7 @@ impl From<RuntimeCapability> for RuntimeCapabilityDto {
             TransportMode::AppServer => "app-server",
             TransportMode::Acp => "acp",
             TransportMode::OneShotCli => "one-shot-cli",
+            TransportMode::LoopbackHttp => "loopback-http",
         }
         .to_string();
         let steering = match c.steering {
@@ -323,6 +348,18 @@ impl From<RuntimeCapability> for RuntimeCapabilityDto {
         let skill_delivery = match c.skill_delivery {
             SkillDeliveryMode::NativeRoots => "native-roots",
             SkillDeliveryMode::PromptIndexOnly => "prompt-index-only",
+        }
+        .to_string();
+        let rewind = match c.rewind {
+            RewindSupport::None => "none",
+            RewindSupport::HistoryOnly => "history-only",
+            RewindSupport::HistoryAndFiles => "history-and-files",
+        }
+        .to_string();
+        let side_question = match c.side_question {
+            SideQuestionMode::None => "none",
+            SideQuestionMode::Native => "native",
+            SideQuestionMode::EphemeralFork => "ephemeral-fork",
         }
         .to_string();
         Self {
@@ -351,6 +388,13 @@ impl From<RuntimeCapability> for RuntimeCapabilityDto {
                 session_start: c.hooks.session_start,
                 pre_compact: c.hooks.pre_compact,
             },
+            rewind,
+            supports_staged_rewind: c.supports_staged_rewind,
+            side_question,
+            supports_turn_diff: c.supports_turn_diff,
+            supports_auto_compaction_toggle: c.supports_auto_compaction_toggle,
+            supports_native_followup_queue: c.supports_native_followup_queue,
+            supports_queue_mode: c.supports_queue_mode,
         }
     }
 }
@@ -817,7 +861,7 @@ impl WorkbenchBackend {
             .map_err(|e| e.to_string())?;
         Ok(recs.into_iter().map(Into::into).collect())
     }
-    fn resolve_flow_workspace_id(
+    pub(crate) fn resolve_flow_workspace_id(
         &self,
         flow_id: &str,
         workspace_id: Option<&str>,

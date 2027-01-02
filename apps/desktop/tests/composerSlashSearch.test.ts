@@ -7,7 +7,15 @@ import {
   isRuntimeNativeSlashCommand,
   searchSlashMenuItems,
 } from "../src/components/chat/composerSlashSearch";
-import type { IndexedCommand, SharedSkill, SlashCommandDescriptor } from "../src/types";
+import { executeSlashCommandWithPriority } from "../src/components/chat/useFlowModelAndSlash";
+import { en } from "../src/i18n/messages/en";
+import type { MessageKey } from "../src/i18n/messages/zh-Hans";
+import type {
+  IndexedCommand,
+  RuntimeCapability,
+  SharedSkill,
+  SlashCommandDescriptor,
+} from "../src/types";
 
 const EMPTY_SKILLS: SharedSkill[] = [];
 
@@ -266,5 +274,503 @@ describe("composerSlashSearch 作用域隔离、5 组与 4 级同名去重", () 
     expect(extractSlashCommandName("  /review src/main.rs")).toBe("review");
     expect(extractSlashCommandName("/src/main.rs")).toBeNull();
     expect(extractSlashCommandName("请检查附件")).toBeNull();
+  });
+});
+
+function makeCaps(overrides: Partial<RuntimeCapability>): RuntimeCapability {
+  return {
+    transport: "acp",
+    supports_resume: true,
+    supports_fork: false,
+    supports_followup: true,
+    steering: "none",
+    supports_mcp: true,
+    supports_tool_policy: true,
+    supports_reasoning_effort: false,
+    supports_compact: false,
+    supports_compact_instructions: false,
+    supports_context_usage: false,
+    skill_delivery: "native-roots",
+    instructions_each_start: false,
+    hooks: {
+      pre_tool_use: false,
+      post_tool_use: false,
+      session_start: false,
+      pre_compact: false,
+    },
+    rewind: "none",
+    supports_staged_rewind: false,
+    side_question: "none",
+    supports_turn_diff: false,
+    supports_auto_compaction_toggle: false,
+    supports_native_followup_queue: false,
+    supports_queue_mode: false,
+    ...overrides,
+  };
+}
+
+describe("composerSlashSearch Phase 3A 能力门控与斜杠拦截", () => {
+  const dshCaps = makeCaps({
+    supports_compact: false,
+    supports_compact_instructions: false,
+    side_question: "none",
+    supports_turn_diff: false,
+  });
+
+  const claudeCaps = makeCaps({
+    transport: "native-stream",
+    supports_compact: true,
+    supports_compact_instructions: true,
+    supports_fork: true,
+    side_question: "native",
+    supports_turn_diff: false,
+  });
+
+  const codexCaps = makeCaps({
+    transport: "app-server",
+    supports_compact: true,
+    supports_compact_instructions: false,
+    supports_fork: true,
+    side_question: "ephemeral-fork",
+    supports_turn_diff: true,
+  });
+
+  test("DSH（全不支持）在 Workflow 与 PlainChat 均彻底隐藏 /compact、/btw、/diff", () => {
+    const leakyProviderCmds: SlashCommandDescriptor[] = [
+      { name: "compact", description: "compact", kind: "command", source: "builtin" },
+      { name: "btw", description: "btw", kind: "command", source: "builtin" },
+      { name: "diff", description: "diff", kind: "command", source: "builtin" },
+    ];
+    const leakyPluginCmds: IndexedCommand[] = [
+      makePluginCmd("/compact", "plugin compact"),
+      makePluginCmd("/btw", "plugin btw"),
+      makePluginCmd("/diff", "plugin diff"),
+    ];
+
+    for (const flowScope of ["workflow", "plain"] as const) {
+      const items = buildSlashMenuItems({
+        runtimeId: "dsh",
+        runtimeDisplayName: "DSH",
+        flowScope,
+        providerCommands: leakyProviderCmds,
+        pluginCommands: leakyPluginCmds,
+        sharedSkills: EMPTY_SKILLS,
+        capabilities: dshCaps,
+        hasNativeSession: true,
+        hasTurnDiffs: false,
+        isAtPromptStart: true,
+      });
+      expect(items.some((i) => i.command === "/compact")).toBe(false);
+      expect(items.some((i) => i.command === "/btw")).toBe(false);
+      expect(items.some((i) => i.command === "/diff")).toBe(false);
+    }
+  });
+
+  test("Claude 展示 /compact 与 /btw（仅限有原生会话时）并隐藏 /diff（存在历史 Diff 时放行 /diff）", () => {
+    // 尚无原生会话：隐藏 /btw，展示 /compact，隐藏 /diff
+    const withoutSession = buildSlashMenuItems({
+      runtimeId: "claude-code",
+      runtimeDisplayName: "Claude Code",
+      flowScope: "plain",
+      providerCommands: [],
+      pluginCommands: [],
+      sharedSkills: EMPTY_SKILLS,
+      capabilities: claudeCaps,
+      hasNativeSession: false,
+      hasTurnDiffs: false,
+      isAtPromptStart: true,
+    });
+    expect(withoutSession.some((i) => i.command === "/compact")).toBe(true);
+    expect(withoutSession.some((i) => i.command === "/btw")).toBe(false);
+    expect(withoutSession.some((i) => i.command === "/diff")).toBe(false);
+
+    // 已有原生会话：在 Workflow 与 PlainChat 均展示 /compact 与 /btw，仍隐藏 /diff
+    for (const flowScope of ["workflow", "plain"] as const) {
+      const withSession = buildSlashMenuItems({
+        runtimeId: "claude-code",
+        runtimeDisplayName: "Claude Code",
+        flowScope,
+        providerCommands: [],
+        pluginCommands: [],
+        sharedSkills: EMPTY_SKILLS,
+        capabilities: claudeCaps,
+        hasNativeSession: true,
+        hasTurnDiffs: false,
+        isAtPromptStart: true,
+      });
+      const compactItem = withSession.find((i) => i.command === "/compact");
+      expect(compactItem).toBeDefined();
+      expect(compactItem?.argumentHint).toBeTruthy();
+      expect(withSession.some((i) => i.command === "/btw")).toBe(true);
+      expect(withSession.some((i) => i.command === "/diff")).toBe(false);
+    }
+
+    // 已有历史 turnDiffs 时允许打开 /diff 查看历史记录
+    const withHistoricalDiff = buildSlashMenuItems({
+      runtimeId: "claude-code",
+      runtimeDisplayName: "Claude Code",
+      flowScope: "plain",
+      providerCommands: [],
+      pluginCommands: [],
+      sharedSkills: EMPTY_SKILLS,
+      capabilities: claudeCaps,
+      hasNativeSession: true,
+      hasTurnDiffs: true,
+      isAtPromptStart: true,
+    });
+    expect(withHistoricalDiff.some((i) => i.command === "/diff")).toBe(true);
+  });
+
+  test("Codex 在 PlainChat 与 Workflow 下均同时展示 /compact、/btw 与 /diff", () => {
+    for (const flowScope of ["workflow", "plain"] as const) {
+      const items = buildSlashMenuItems({
+        runtimeId: "codex",
+        runtimeDisplayName: "Codex",
+        flowScope,
+        providerCommands: [],
+        pluginCommands: [],
+        sharedSkills: EMPTY_SKILLS,
+        capabilities: codexCaps,
+        hasNativeSession: true,
+        hasTurnDiffs: false,
+        isAtPromptStart: true,
+      });
+      const compactItem = items.find((i) => i.command === "/compact");
+      expect(compactItem).toBeDefined();
+      // Codex 不支持自定义压缩指令，不应提示可选指令占位
+      expect(compactItem?.argumentHint).toBeUndefined();
+      expect(items.some((i) => i.command === "/btw")).toBe(true);
+      expect(items.some((i) => i.command === "/diff")).toBe(true);
+    }
+  });
+
+  test("executeSlashCommandWithPriority 严格拦截 /compact、/btw、/diff 且绝不回退原始 prompt", async () => {
+    const compactCalls: Array<{ flowId: string; instructions: string | null }> = [];
+    const sideQuestions: Array<string | undefined> = [];
+    const warns: string[] = [];
+    let diffOpened = 0;
+
+    const fakeHostApi = {
+      compactOrchestratorSession: async (flowId: string, instructions?: string | null) => {
+        compactCalls.push({ flowId, instructions: instructions ?? null });
+      },
+      executePluginCommand: async () => {
+        throw new Error("should not call plugin command");
+      },
+    };
+
+    // 1. Claude `/compact 保留关键架构决策` 直调原生压缩 RPC
+    const handledClaudeCompact = await executeSlashCommandWithPriority({
+      cmd: { command: "/compact", label: "/compact", description: "" },
+      args: "保留关键架构决策",
+      flowId: "flow-1",
+      workspaceId: "ws-1",
+      flowScope: "plain",
+      capabilities: claudeCaps,
+      hasNativeSession: true,
+      hasTurnDiffs: false,
+      mergedProviderCommands: [{ name: "compact", kind: "command", source: "builtin" }],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      onOpenSideQuestion: (q) => sideQuestions.push(q),
+      onOpenTurnDiff: () => {
+        diffOpened += 1;
+      },
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: () => {},
+      notifyErr: () => {},
+      notifyInfo: () => {},
+    });
+    expect(handledClaudeCompact).toBe(true);
+    expect(compactCalls).toEqual([{ flowId: "flow-1", instructions: "保留关键架构决策" }]);
+
+    // 2. Codex 不支持压缩指令时传入参数必须拦截拒绝，绝不回退成原始 prompt
+    const handledCodexCompactWithArgs = await executeSlashCommandWithPriority({
+      cmd: { command: "/compact", label: "/compact", description: "" },
+      args: "只要最近错误",
+      flowId: "flow-1",
+      workspaceId: "ws-1",
+      flowScope: "plain",
+      capabilities: codexCaps,
+      hasNativeSession: true,
+      hasTurnDiffs: false,
+      mergedProviderCommands: [{ name: "compact", kind: "command", source: "builtin" }],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: () => {},
+      notifyErr: () => {},
+      notifyInfo: () => {},
+    });
+    expect(handledCodexCompactWithArgs).toBe(true);
+    expect(compactCalls).toHaveLength(1);
+    expect(warns.length).toBeGreaterThan(0);
+
+    // 3. `/btw` 拦截并打开支线浮层自动带入问题；DSH 下同样拦截拒绝不写入主会话
+    const handledBtw = await executeSlashCommandWithPriority({
+      cmd: { command: "/btw", label: "/btw", description: "" },
+      args: "这个报错是什么意思",
+      flowId: "flow-1",
+      workspaceId: "ws-1",
+      flowScope: "workflow",
+      capabilities: claudeCaps,
+      hasNativeSession: true,
+      hasTurnDiffs: false,
+      mergedProviderCommands: [],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      onOpenSideQuestion: (q) => sideQuestions.push(q),
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: () => {},
+      notifyErr: () => {},
+      notifyInfo: () => {},
+    });
+    expect(handledBtw).toBe(true);
+    expect(sideQuestions).toEqual(["这个报错是什么意思"]);
+
+    const handledDshBtw = await executeSlashCommandWithPriority({
+      cmd: { command: "/btw", label: "/btw", description: "" },
+      args: "不允许泄漏",
+      flowId: "flow-1",
+      workspaceId: "ws-1",
+      flowScope: "plain",
+      capabilities: dshCaps,
+      hasNativeSession: true,
+      hasTurnDiffs: false,
+      mergedProviderCommands: [],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      onOpenSideQuestion: (q) => sideQuestions.push(q),
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: () => {},
+      notifyErr: () => {},
+      notifyInfo: () => {},
+    });
+    expect(handledDshBtw).toBe(true);
+    expect(sideQuestions).toEqual(["这个报错是什么意思"]);
+
+    // 4. `/diff` 在 PlainChat 与 Workflow 对 Codex 均生效
+    for (const flowScope of ["plain", "workflow"] as const) {
+      const handledDiff = await executeSlashCommandWithPriority({
+        cmd: { command: "/diff", label: "/diff", description: "" },
+        args: "",
+        flowId: "flow-1",
+        workspaceId: "ws-1",
+        flowScope,
+        capabilities: codexCaps,
+        hasNativeSession: true,
+        hasTurnDiffs: false,
+        mergedProviderCommands: [],
+        pluginCommands: [],
+        hostApi: fakeHostApi,
+        onPluginCommandResult: () => {},
+        onOpenTurnDiff: () => {
+          diffOpened += 1;
+        },
+        notifyWarn: (m) => warns.push(m),
+        notifyOk: () => {},
+        notifyErr: () => {},
+        notifyInfo: () => {},
+      });
+      expect(handledDiff).toBe(true);
+    }
+    expect(diffOpened).toBe(2);
+  });
+
+  test("未传 capabilities 时 /diff 绝不误拒，且 onBeforeExecutePlugin 拦截 /diff 并给出提示", async () => {
+    const warns: string[] = [];
+    let artifactsOpened = 0;
+    let diffOpened = 0;
+    const fakeHostApi = {
+      compactOrchestratorSession: async () => {},
+      executePluginCommand: async () => {
+        throw new Error("should not call plugin command");
+      },
+    };
+
+    // 1. Workflow 未传 capabilities 但传入 hasTurnDiffs=false（模拟 store 兜底空数组）时，走兼容回退打开交付件而非误拒
+    const handledCompatWorkflow = await executeSlashCommandWithPriority({
+      cmd: { command: "/diff", label: "/diff", description: "" },
+      args: "",
+      flowId: "flow-compat",
+      workspaceId: "ws-1",
+      flowScope: "workflow",
+      capabilities: undefined,
+      hasTurnDiffs: false,
+      mergedProviderCommands: [],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      onOpenArtifacts: () => {
+        artifactsOpened += 1;
+      },
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: () => {},
+      notifyErr: () => {},
+      notifyInfo: () => {},
+    });
+    expect(handledCompatWorkflow).toBe(true);
+    expect(artifactsOpened).toBe(1);
+    expect(warns).toEqual([]);
+
+    // 2. 未传 capabilities 但已有历史 turnDiffs 时直接放行打开原生 Diff
+    const handledHasDiffs = await executeSlashCommandWithPriority({
+      cmd: { command: "/diff", label: "/diff", description: "" },
+      args: "",
+      flowId: "flow-compat",
+      workspaceId: "ws-1",
+      flowScope: "plain",
+      capabilities: null,
+      hasTurnDiffs: true,
+      mergedProviderCommands: [],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      onOpenTurnDiff: () => {
+        diffOpened += 1;
+      },
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: () => {},
+      notifyErr: () => {},
+      notifyInfo: () => {},
+    });
+    expect(handledHasDiffs).toBe(true);
+    expect(diffOpened).toBe(1);
+    expect(warns).toEqual([]);
+
+    // 3. onBeforeExecutePlugin 返回 false 时，/diff 必须同样被拦截并提示，绝不漏发为普通 prompt
+    const handledNotReady = await executeSlashCommandWithPriority({
+      cmd: { command: "/diff", label: "/diff", description: "" },
+      args: "",
+      flowId: "flow-compat",
+      workspaceId: "ws-1",
+      flowScope: "workflow",
+      capabilities: codexCaps,
+      hasTurnDiffs: false,
+      mergedProviderCommands: [],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      onBeforeExecutePlugin: () => false,
+      onOpenTurnDiff: () => {
+        diffOpened += 1;
+      },
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: () => {},
+      notifyErr: () => {},
+      notifyInfo: () => {},
+    });
+    expect(handledNotReady).toBe(true);
+    expect(diffOpened).toBe(1);
+    expect(warns.length).toBe(1);
+  });
+
+  test("executeSlashCommandWithPriority 注入英文翻译器时全部门控与执行提示均输出英文且无硬编码中文", async () => {
+    const warns: string[] = [];
+    const infos: string[] = [];
+    const oks: string[] = [];
+    const enT = (key: MessageKey, params?: Record<string, string | number>) => {
+      const tpl = en[key];
+      if (!params) return tpl;
+      return tpl.replace(/\{(\w+)\}/g, (_, k: string) =>
+        params[k] !== undefined ? String(params[k]) : `{${k}}`
+      );
+    };
+    const fakeHostApi = {
+      compactOrchestratorSession: async () => {},
+      executePluginCommand: async () => ({
+        command: "/hello",
+        output: "",
+        exit_code: 0,
+      }),
+    };
+
+    await executeSlashCommandWithPriority({
+      cmd: { command: "/compact", label: "/compact", description: "" },
+      args: "",
+      flowId: "flow-en",
+      workspaceId: "ws-1",
+      flowScope: "plain",
+      capabilities: dshCaps,
+      mergedProviderCommands: [],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      t: enT,
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: (m) => oks.push(m),
+      notifyErr: () => {},
+      notifyInfo: (m) => infos.push(m),
+    });
+
+    await executeSlashCommandWithPriority({
+      cmd: { command: "/btw", label: "/btw", description: "" },
+      args: "",
+      flowId: "flow-en",
+      workspaceId: "ws-1",
+      flowScope: "plain",
+      capabilities: claudeCaps,
+      hasNativeSession: true,
+      mergedProviderCommands: [],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      t: enT,
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: (m) => oks.push(m),
+      notifyErr: () => {},
+      notifyInfo: (m) => infos.push(m),
+    });
+
+    await executeSlashCommandWithPriority({
+      cmd: { command: "/diff", label: "/diff", description: "" },
+      args: "",
+      flowId: "flow-en",
+      workspaceId: "ws-1",
+      flowScope: "plain",
+      capabilities: dshCaps,
+      hasTurnDiffs: false,
+      mergedProviderCommands: [],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      t: enT,
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: (m) => oks.push(m),
+      notifyErr: () => {},
+      notifyInfo: (m) => infos.push(m),
+    });
+
+    await executeSlashCommandWithPriority({
+      cmd: { command: "/hello", label: "/hello", description: "" },
+      args: "",
+      flowId: "flow-en",
+      workspaceId: "ws-1",
+      flowScope: "plain",
+      capabilities: claudeCaps,
+      mergedProviderCommands: [],
+      pluginCommands: [makePluginCmd("/hello", "Hello plugin")],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      t: enT,
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: (m) => oks.push(m),
+      notifyErr: () => {},
+      notifyInfo: (m) => infos.push(m),
+    });
+
+    expect(warns).toEqual([
+      en["runtimeV3.slash.compactUnsupported"],
+      en["runtimeV3.slash.turnDiffUnsupported"],
+    ]);
+    expect(infos).toEqual([en["runtimeV3.slash.sideQuestionNotReady"]]);
+    expect(oks).toEqual(["Executed plugin command /hello"]);
+    for (const msg of [...warns, ...infos, ...oks]) {
+      expect(/[\u4e00-\u9fff]/.test(msg)).toBe(false);
+    }
   });
 });

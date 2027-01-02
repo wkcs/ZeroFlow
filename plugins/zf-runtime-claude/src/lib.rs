@@ -1,4 +1,4 @@
-//! Claude Code CLI Runtime v3 适配器（`zeroflow:runtime@3.1.0`）。
+//! Claude Code CLI Runtime v3 适配器（`zeroflow:runtime@3.2.0`）。
 //! 支持长驻 `stream-json` 多轮热会话、原生 5 档权限模式动态探测与阶梯热切、
 //! 双向 `control_request`/`control_response` 实时审批（含 `ExitPlanMode` 与 `AskUserQuestion`）、
 //! 以及基于 `parent_tool_use_id` 的嵌套 Subagent 与乱序帧原地合并。
@@ -22,9 +22,9 @@ use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, Agen
 use zf_contracts::zeroflow_runtime::types::{
     AgentEvent, AttachmentItem, AuthState, AuthStatus, EnvPair, HookCapabilities, HookSpec,
     InteractionMode, ModelDescriptor, OptionChoice, OptionDescriptor, OptionKind, OptionRole,
-    RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor,
-    SteeringMode, TextChunkEvent, ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent,
-    TransportMode,
+    RewindSupport, RuntimeCapability, RuntimeInfo, SessionOpenSpec, SideQuestionMode,
+    SkillDeliveryMode, SlashCommandDescriptor, SteeringMode, TextChunkEvent, ToolFinishedEvent,
+    ToolPolicySpec, ToolStartedEvent, TransportMode,
 };
 use zf_runtime_kit::acp_modes::extract_context_window;
 use zf_runtime_kit::command_scan::{
@@ -205,7 +205,7 @@ pub fn claude_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability
     RuntimeCapability {
         transport: TransportMode::NativeStream,
         supports_resume: true,
-        supports_fork: false,
+        supports_fork: true,
         supports_followup: true,
         steering: SteeringMode::InjectLive,
         supports_mcp: true,
@@ -228,6 +228,13 @@ pub fn claude_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability
             session_start: true,
             pre_compact: true,
         },
+        rewind: RewindSupport::HistoryAndFiles,
+        supports_staged_rewind: false,
+        side_question: SideQuestionMode::Native,
+        supports_turn_diff: false,
+        supports_auto_compaction_toggle: false,
+        supports_native_followup_queue: false,
+        supports_queue_mode: false,
     }
 }
 
@@ -306,6 +313,7 @@ pub fn prepare_claude_launch_with_uid(
     };
 
     // 长驻双向流式会话参数：彻底移除 `--permission-prompts none`，启用 `--permission-prompt-tool stdio`
+    // 与 `--replay-user-messages`（配合 `enableFileCheckpointing` 捕获每轮用户消息真实 UUID 检查点）
     let mut args: Vec<String> = vec![
         "-p".into(),
         "--output-format".into(),
@@ -314,6 +322,7 @@ pub fn prepare_claude_launch_with_uid(
         "stream-json".into(),
         "--verbose".into(),
         "--include-partial-messages".into(),
+        "--replay-user-messages".into(),
         "--permission-prompt-tool".into(),
         "stdio".into(),
         "--permission-mode".into(),
@@ -542,6 +551,12 @@ pub fn prepare_claude_launch_with_uid(
         .any(|(k, _)| k.eq_ignore_ascii_case("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"))
     {
         env.push(("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT".into(), "0".into()));
+    }
+    if !env
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"))
+    {
+        env.push(("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(), "1".into()));
     }
     let zf_bin = spec.tool_policy.zf_bin_path.trim();
     if !zf_bin.is_empty()

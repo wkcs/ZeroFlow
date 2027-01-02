@@ -410,6 +410,36 @@ pub fn apply_commit_session_turn_with_meta(
             }
         });
 
+        let context_usage = if same_sid {
+            prev_entry.as_ref().and_then(|h| h.context_usage.clone())
+        } else {
+            None
+        };
+        let auto_compaction_enabled = if same_sid {
+            prev_entry.as_ref().and_then(|h| h.auto_compaction_enabled)
+        } else {
+            None
+        };
+        let queue_steering_mode = if same_sid {
+            prev_entry
+                .as_ref()
+                .and_then(|h| h.queue_steering_mode.clone())
+        } else {
+            None
+        };
+        let queue_followup_mode = if same_sid {
+            prev_entry
+                .as_ref()
+                .and_then(|h| h.queue_followup_mode.clone())
+        } else {
+            None
+        };
+        let staged_rewind = if same_sid {
+            prev_entry.as_ref().and_then(|h| h.staged_rewind.clone())
+        } else {
+            None
+        };
+
         record.handles.insert(
             target_runtime.to_string(),
             RuntimeHandleEntry {
@@ -420,6 +450,11 @@ pub fn apply_commit_session_turn_with_meta(
                 last_input_tokens,
                 account_fingerprint,
                 agent_id,
+                context_usage,
+                auto_compaction_enabled,
+                queue_steering_mode,
+                queue_followup_mode,
+                staged_rewind,
             },
         );
     }
@@ -1075,6 +1110,11 @@ mod tests {
                     last_input_tokens: None,
                     account_fingerprint: None,
                     agent_id: None,
+                    context_usage: None,
+                    auto_compaction_enabled: None,
+                    queue_steering_mode: None,
+                    queue_followup_mode: None,
+                    staged_rewind: None,
                 },
             );
         }
@@ -1306,6 +1346,13 @@ mod tests {
                 session_start: true,
                 pre_compact: false,
             },
+            rewind: zf_contracts::zeroflow_runtime::types::RewindSupport::None,
+            supports_staged_rewind: false,
+            side_question: zf_contracts::zeroflow_runtime::types::SideQuestionMode::None,
+            supports_turn_diff: false,
+            supports_auto_compaction_toggle: false,
+            supports_native_followup_queue: false,
+            supports_queue_mode: false,
         };
         let (model, effort) = sanitize_cross_runtime_options(
             true,
@@ -1680,5 +1727,72 @@ mod tests {
             &[],
         );
         assert_eq!(empty_target, None);
+    }
+
+    #[test]
+    fn commit_turn_preserves_v3_handle_fields_on_same_sid_and_resets_on_new_sid() {
+        let mut binding = make_binding("claude-code", vec![("claude-code", "sid-1", 10)]);
+        let usage = zf_store::StoredContextUsage {
+            used_tokens: 40_000,
+            context_window: 200_000,
+            auto_compact_window: Some(160_000),
+            cache_read_tokens: 10_000,
+            cache_write_tokens: 2_000,
+            breakdown_json: None,
+            updated_at: "2027-01-01T00:00:00Z".into(),
+        };
+        let staged = zf_store::StagedRewindState {
+            target_transcript_id: 8,
+            checkpoint_id: "cp-8".into(),
+            revert_files: true,
+            staged_at: "2027-01-01T00:00:05Z".into(),
+        };
+        {
+            let h = binding.handles.get_mut("claude-code").unwrap();
+            h.context_usage = Some(usage.clone());
+            h.auto_compaction_enabled = Some(false);
+            h.queue_steering_mode = Some("all".into());
+            h.queue_followup_mode = Some("one_at_a_time".into());
+            h.staged_rewind = Some(staged.clone());
+        }
+
+        // 同一 vendor_session_id 提交新一轮时必须保留全部 Phase 3A 句柄状态
+        let same = apply_commit_session_turn_with_meta(
+            Some(binding.clone()),
+            "f1",
+            "_orchestrator",
+            "claude-code",
+            Some("claude-sonnet-4-6"),
+            Some("sid-1"),
+            20,
+            &CommitSessionMeta::default(),
+        );
+        let h_same = same.handles.get("claude-code").unwrap();
+        assert_eq!(h_same.context_usage.as_ref(), Some(&usage));
+        assert_eq!(h_same.auto_compaction_enabled, Some(false));
+        assert_eq!(h_same.queue_steering_mode.as_deref(), Some("all"));
+        assert_eq!(
+            h_same.queue_followup_mode.as_deref(),
+            Some("one_at_a_time")
+        );
+        assert_eq!(h_same.staged_rewind.as_ref(), Some(&staged));
+
+        // 切换为全新 vendor_session_id 时应重置为 None，防止旧会话上下文占用污染新会话
+        let fresh = apply_commit_session_turn_with_meta(
+            Some(same),
+            "f1",
+            "_orchestrator",
+            "claude-code",
+            Some("claude-sonnet-4-6"),
+            Some("sid-2"),
+            30,
+            &CommitSessionMeta::default(),
+        );
+        let h_fresh = fresh.handles.get("claude-code").unwrap();
+        assert_eq!(h_fresh.context_usage, None);
+        assert_eq!(h_fresh.auto_compaction_enabled, None);
+        assert_eq!(h_fresh.queue_steering_mode, None);
+        assert_eq!(h_fresh.queue_followup_mode, None);
+        assert_eq!(h_fresh.staged_rewind, None);
     }
 }

@@ -18,6 +18,7 @@ import {
   Workflow,
 } from "lucide-react";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 import { subscribeHostEvent, useHostStore } from "../stores/hostStore";
 import { HostConnectionBanner } from "../components/remote/HostConnectionBanner";
 import { FlowDetailLoadingSheet } from "../components/flow/FlowDetailLoadingSheet";
@@ -44,8 +45,13 @@ import { InlineAgentDrawer } from "../components/config/InlineAgentDrawer";
 import { useRegisterQuoteToChatHandler } from "../components/context-menu";
 import { ChatComposer, type QuotedInsertionPayload } from "../components/chat/ChatComposer";
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
-import { MessagesTimeline, type UndoAssistantPayload } from "../components/chat/MessagesTimeline";
+import { MessagesTimeline } from "../components/chat/MessagesTimeline";
+import { RewindConfirmModal } from "../components/chat/RewindConfirmModal";
+import { shouldAutoDrainQueuedMessages } from "../components/chat/runtimeV3Capabilities";
+import { SideQuestionPopover } from "../components/chat/SideQuestionPopover";
 import { SubagentDetailDrawer } from "../components/chat/SubagentDetailDrawer";
+import { TurnDiffSheet } from "../components/chat/TurnDiffSheet";
+import { useFlowRuntimeV3Actions } from "../components/chat/useFlowRuntimeV3Actions";
 import { useFlowSubagents } from "../components/chat/useFlowSubagents";
 import {
   deriveLastActiveRuntimeId,
@@ -71,6 +77,8 @@ import {
   setOptimisticHuman as storeSetOptimisticHuman,
   setOrchestratorLiveTurn,
   setQueuedMessages as storeSetQueuedMessages,
+  storeClearQueuedMessages,
+  storeSetQueueHeld,
   useFlowRuntimeSelection,
   useFlowSession,
 } from "../components/chat/flowSessionStore";
@@ -187,6 +195,7 @@ export function FlowDetailView({
   onOpenPlaybookInStudio,
   onWorktreeChanged,
 }: Props) {
+  const { t } = useI18n();
   const sessionKey = useMemo(() => makeFlowSessionKey(hostId, flowId), [hostId, flowId]);
   const hostApi = useMemo(() => api.forHost(hostId), [hostId]);
   const { statuses: hostStatuses } = useHostStore();
@@ -211,6 +220,7 @@ export function FlowDetailView({
   const optimisticHumanEntry = sessionSnap.optimisticHuman;
   const isSending = sessionSnap.sending;
   const queuedMessages = sessionSnap.queuedMessages;
+  const queueHeld = sessionSnap.queueHeld;
 
   const [orchMessages, setOrchMessages] = useState<TranscriptItemRecord[]>(
     () => getFlowSessionSnapshot(sessionKey).cachedMessages
@@ -260,6 +270,18 @@ export function FlowDetailView({
   const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
   const isTurnBusyForHook = Boolean(liveTurn) || Boolean(detail?.orchestrator_busy) || isSending;
   const openArtifactsForSlashRef = useRef<() => void>(() => {});
+  const openTurnDiffForSlashRef = useRef<() => void>(() => {});
+  const composerAnchorRef = useRef<HTMLDivElement | null>(null);
+  const loadAllRef = useRef<() => Promise<void>>(async () => {});
+  const sendChatRef = useRef<(payload: { text: string; attachments: ChatAttachment[] }) => Promise<void>>(async () => {});
+  const v3Actions = useFlowRuntimeV3Actions({
+    hostId, hostApi, hostPhase, workspaceId, flowId, sessionKey,
+    runtimeConfigs, runtimeChoice, sessionSnap, isBusy: isTurnBusyForHook,
+    onReloadSession: () => loadAllRef.current(),
+    onRestoreDraft: setRestoredDraft,
+    onResendEdited: (payload) => sendChatRef.current(payload),
+    onFlowForked,
+  });
   const {
     modelOptionPreferences,
     mergedProviderCommands,
@@ -278,8 +300,14 @@ export function FlowDetailView({
     probedCommands: providerCommands,
     pluginCommands,
     isBusy: isTurnBusyForHook,
+    capabilities: v3Actions.activeCapabilities,
+    hasNativeSession: sessionSnap.hasNativeSession,
+    hasTurnDiffs: sessionSnap.turnDiffs.length > 0,
     onPluginCommandResult: setPluginCmdResult,
     onOpenArtifacts: () => openArtifactsForSlashRef.current(),
+    onCompactSession: v3Actions.handleCompactSession,
+    onOpenSideQuestion: v3Actions.openSideQuestion,
+    onOpenTurnDiff: () => openTurnDiffForSlashRef.current(),
     onBeforeExecutePlugin: () => Boolean(detailRef.current),
   });
 
@@ -356,7 +384,6 @@ export function FlowDetailView({
   const activeSessionKeyRef = useRef<string>(sessionKey);
   const loadSeqRef = useRef<number>(0);
   const detailRef = useRef<FlowDetail | null>(null);
-  const interruptedByUserRef = useRef(false);
   const prevBusyRef = useRef(false);
   const stoppingRef = useRef(false);
 
@@ -399,13 +426,18 @@ export function FlowDetailView({
     return new Set(artifacts.map((a) => a.artifact_key)).size;
   }, []);
 
-  // 打开或聚焦核心内容浏览器标签（画布 / 交付件 / 文件 / 终端）
+  // 打开或聚焦核心内容浏览器标签（画布 / 交付件 / 变更 / 文件 / 终端）
   const openCoreBrowserTab = useCallback(
-    (kind: "canvas" | "artifacts" | "files" | "terminal") => {
+    (kind: "canvas" | "artifacts" | "diff" | "files" | "terminal") => {
+      if (kind === "diff") {
+        if (!v3Actions.canShowTurnDiff) return;
+        void v3Actions.refreshTurnDiffs(false);
+      }
       const id = `core:${kind}`;
       const titleMap: Record<typeof kind, string> = {
         canvas: "画布",
         artifacts: "交付件",
+        diff: t("runtimeV3.turnDiff.tabLabel"),
         files: "文件",
         terminal: "终端",
       };
@@ -417,14 +449,17 @@ export function FlowDetailView({
             ? { id, kind, title: titleMap[kind], sessionId: `term:${hostId}:${flowId}:1` }
             : kind === "artifacts"
             ? { id, kind, title: titleMap[kind], count: getArtifactGroupCount() }
+            : kind === "diff"
+            ? { id, kind, title: titleMap[kind], count: v3Actions.latestTurnDiffFileCount }
             : { id, kind, title: titleMap[kind] };
         return [...prev, created];
       });
       setActiveBrowserTabId(id);
     },
-    [hostId, flowId, getArtifactGroupCount]
+    [hostId, flowId, getArtifactGroupCount, t, v3Actions.canShowTurnDiff, v3Actions.latestTurnDiffFileCount, v3Actions.refreshTurnDiffs]
   );
   openArtifactsForSlashRef.current = () => openCoreBrowserTab("artifacts");
+  openTurnDiffForSlashRef.current = () => openCoreBrowserTab("diff");
 
   // 打开独立节点对话轨迹标签页（一条轨迹一个标签页，同节点复用并聚焦）
   const openNodeTraceTab = useCallback((nodeKey: string) => {
@@ -586,12 +621,16 @@ export function FlowDetailView({
     (
       newTabId: string,
       target:
-        | { mode: "core"; kind: "canvas" | "artifacts" | "files" | "terminal" }
+        | { mode: "core"; kind: "canvas" | "artifacts" | "diff" | "files" | "terminal" }
         | { mode: "trace"; nodeKey: string }
         | { mode: "file"; filePath: string; relPath: string }
         | { mode: "plugin"; pluginName: string; slotId: string; title: string }
     ) => {
       if (target.mode === "core") {
+        if (target.kind === "diff") {
+          if (!v3Actions.canShowTurnDiff) return;
+          void v3Actions.refreshTurnDiffs(false);
+        }
         const existingId = `core:${target.kind}`;
         const hasExisting = browserTabs.some((t) => t.id === existingId);
         if (hasExisting) {
@@ -602,6 +641,7 @@ export function FlowDetailView({
         const titleMap = {
           canvas: "画布",
           artifacts: "交付件",
+          diff: t("runtimeV3.turnDiff.tabLabel"),
           files: "文件",
           terminal: "终端",
         };
@@ -619,6 +659,13 @@ export function FlowDetailView({
                 kind: "artifacts",
                 title: titleMap[target.kind],
                 count: getArtifactGroupCount(),
+              }
+            : target.kind === "diff"
+            ? {
+                id: existingId,
+                kind: "diff",
+                title: titleMap[target.kind],
+                count: v3Actions.latestTurnDiffFileCount,
               }
             : { id: existingId, kind: target.kind, title: titleMap[target.kind] };
         setBrowserTabs((prev) => prev.map((t) => (t.id === newTabId ? created : t)));
@@ -699,7 +746,7 @@ export function FlowDetailView({
       );
       setActiveBrowserTabId(fileTabId);
     },
-    [browserTabs, hostId, flowId, getArtifactGroupCount]
+    [browserTabs, hostId, flowId, getArtifactGroupCount, t, v3Actions.canShowTurnDiff, v3Actions.latestTurnDiffFileCount, v3Actions.refreshTurnDiffs]
   );
 
   // 快捷键 1 / 2 / 3 / 4 / 5 快速切换右侧浏览器：画布 / 轨迹 / 交付件 / 文件 / 终端
@@ -850,6 +897,7 @@ export function FlowDetailView({
     try {
       const d = await hostApi.getFlowDetail(workspaceId, flowId);
       void subagents.refreshSubagents();
+      void v3Actions.refreshRuntimeV3State(false);
       if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
       const orch = await hostApi.listTranscripts(flowId, "orchestrator");
       if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
@@ -877,7 +925,8 @@ export function FlowDetailView({
         setLoadError(err instanceof Error ? err.message : String(err));
       }
     }
-  }, [hostApi, sessionKey, workspaceId, flowId, subagents.refreshSubagents]);
+  }, [hostApi, sessionKey, workspaceId, flowId, subagents.refreshSubagents, v3Actions.refreshRuntimeV3State]);
+  loadAllRef.current = loadAll;
 
   useEffect(() => {
     if (hostPhase === "connected") {
@@ -1027,7 +1076,7 @@ export function FlowDetailView({
       attachments: ChatAttachment[];
       slashCommand?: string;
     }) => {
-      interruptedByUserRef.current = false;
+      storeSetQueueHeld(sessionKey, false);
       const cleanMessage = (text || (slashCommand ?? "")).trim();
       const uploads = toAttachmentUploads(attachments);
       const anchorId = latestTranscriptId(orchMessages);
@@ -1251,26 +1300,28 @@ export function FlowDetailView({
   const isOrchestratorBusy =
     isOrchestratorTurnBusy || runningChildNodes.length > 0;
 
-  // 当前总编排轮次空闲且非用户主动暂停时，自动取出待发送队列中的下一条追加消息并发送
+  // 当前总编排轮次空闲且非 `queueHeld` 暂停态时，自动取出待发送队列中的下一条追加消息并发送
   // （不依赖 wasBusy 边沿触发，也不被后台子节点长时间阻塞，避免追加消息在状态切换瞬间卡死队列）
   useEffect(() => {
     prevBusyRef.current = isOrchestratorBusy;
     if (
-      !isOrchestratorTurnBusy &&
-      !isSending &&
-      queuedMessages.length > 0 &&
-      !interruptedByUserRef.current
+      shouldAutoDrainQueuedMessages({
+        isBusy: isOrchestratorTurnBusy,
+        isSending,
+        queueHeld,
+        queuedCount: queuedMessages.length,
+      })
     ) {
       const [nextItem, ...rest] = queuedMessages;
       storeSetQueuedMessages(sessionKey, rest);
       void handleSendChat({ text: nextItem.text, attachments: nextItem.attachments });
     }
-  }, [sessionKey, isOrchestratorBusy, isOrchestratorTurnBusy, isSending, queuedMessages, handleSendChat]);
+  }, [sessionKey, isOrchestratorBusy, isOrchestratorTurnBusy, isSending, queuedMessages, queueHeld, handleSendChat]);
 
   const handleInterrupt = async (force = false) => {
     if (!force && stoppingRef.current) return;
     stoppingRef.current = true;
-    interruptedByUserRef.current = true;
+    storeSetQueueHeld(sessionKey, true);
     try {
       const interruptedNodes = await hostApi.interruptOrchestrator(workspaceId, flowId, force);
       clearAllLiveTurns(sessionKey);
@@ -1287,120 +1338,7 @@ export function FlowDetailView({
     }
   };
 
-  const hydrateAttachmentsForResend = useCallback(
-    async (atts: ChatAttachment[]): Promise<ChatAttachment[]> => {
-      if (atts.length === 0) return [];
-      const out: ChatAttachment[] = [];
-      for (const att of atts) {
-        if (att.dataBase64) {
-          out.push(att);
-          continue;
-        }
-        if (att.relative_path) {
-          try {
-            const loaded = await hostApi.getChatAttachment(workspaceId, flowId, att.relative_path);
-            if (loaded.encoding === "base64") {
-              out.push({
-                ...att,
-                dataBase64: loaded.content,
-                thumbnail_data_url:
-                  att.thumbnail_data_url ??
-                  (loaded.mime.startsWith("image/")
-                    ? `data:${loaded.mime};base64,${loaded.content}`
-                    : undefined),
-              });
-              continue;
-            }
-            if (loaded.encoding === "utf8") {
-              const bytes = new TextEncoder().encode(loaded.content);
-              let bin = "";
-              for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-              out.push({
-                ...att,
-                dataBase64: btoa(bin),
-                textPreview: loaded.content,
-              });
-              continue;
-            }
-          } catch {
-            // fallback if original file missing
-          }
-        }
-        if (att.textPreview !== undefined) {
-          const bytes = new TextEncoder().encode(att.textPreview);
-          let bin = "";
-          for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-          out.push({ ...att, dataBase64: btoa(bin) });
-        }
-      }
-      return out;
-    },
-    [hostApi, workspaceId, flowId]
-  );
-
-  const handleEditHumanTurn = useCallback(
-    async (transcriptItemId: number, newText: string, attachments: ChatAttachment[]) => {
-      interruptedByUserRef.current = true;
-      try {
-        const hydrated = await hydrateAttachmentsForResend(attachments);
-        await hostApi.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId);
-        storeSetQueuedMessages(sessionKey, []);
-        await loadAll();
-        await handleSendChat({ text: newText, attachments: hydrated });
-      } catch (e) {
-        toast.err(String(e));
-      }
-    },
-    [hostApi, sessionKey, workspaceId, flowId, hydrateAttachmentsForResend, loadAll, handleSendChat]
-  );
-
-  const handleForkTurn = useCallback(
-    async (transcriptItemId: number) => {
-      try {
-        const forked = await hostApi.forkOrchestratorTurn(workspaceId, flowId, transcriptItemId);
-        toast.ok("已从该回复创建独立对话分支");
-        onFlowForked?.(forked, hostId);
-      } catch (e) {
-        toast.err(String(e));
-      }
-    },
-    [hostApi, hostId, workspaceId, flowId, onFlowForked]
-  );
-
-  const handleUndoAssistantTurn = useCallback(
-    async ({ assistantTurnId, nextTurnId, prevHumanTurn }: UndoAssistantPayload) => {
-      interruptedByUserRef.current = true;
-      try {
-        if (nextTurnId !== null) {
-          const deleted = await hostApi.revertOrchestratorTurn(workspaceId, flowId, nextTurnId);
-          storeSetQueuedMessages(sessionKey, []);
-          toast.ok(`已回退到此回复状态（移除后续 ${deleted} 条记录）`);
-          await loadAll();
-          return;
-        }
-        if (prevHumanTurn) {
-          const hydrated = await hydrateAttachmentsForResend(prevHumanTurn.attachments);
-          await hostApi.revertOrchestratorTurn(workspaceId, flowId, prevHumanTurn.id);
-          storeSetQueuedMessages(sessionKey, []);
-          setRestoredDraft({
-            id: Date.now(),
-            text: prevHumanTurn.content,
-            attachments: hydrated,
-          });
-          toast.ok("已撤回本轮对话，原消息已放回输入框");
-          await loadAll();
-          return;
-        }
-        await hostApi.revertOrchestratorTurn(workspaceId, flowId, assistantTurnId);
-        storeSetQueuedMessages(sessionKey, []);
-        toast.ok("已撤回该回复");
-        await loadAll();
-      } catch (e) {
-        toast.err(String(e));
-      }
-    },
-    [hostApi, sessionKey, workspaceId, flowId, hydrateAttachmentsForResend, loadAll]
-  );
+  sendChatRef.current = handleSendChat;
 
   const handleMessageLinkCopied = useCallback(() => {
     toast.ok("已复制消息链接");
@@ -1408,7 +1346,7 @@ export function FlowDetailView({
 
   const handleQueueMessage = (payload: { text: string; attachments: ChatAttachment[] }) => {
     // 用户主动追加新消息时清除暂停抑制标记，确保本轮结束后可正常发送
-    interruptedByUserRef.current = false;
+    storeSetQueueHeld(sessionKey, false);
     storeSetQueuedMessages(sessionKey, (prev) => [
       ...prev,
       {
@@ -1421,7 +1359,7 @@ export function FlowDetailView({
   };
 
   const handleSteerMessage = async (payload: { text: string; attachments: ChatAttachment[] }) => {
-    interruptedByUserRef.current = false;
+    storeSetQueueHeld(sessionKey, false);
     if (!isOrchestratorTurnBusy) {
       await handleSendChat(payload);
       return;
@@ -1585,7 +1523,8 @@ export function FlowDetailView({
     if (!detail) return;
     try {
       await hostApi.clearOrchestratorSession(workspaceId, flowId);
-      storeSetQueuedMessages(sessionKey, []);
+      storeClearQueuedMessages(sessionKey);
+      await v3Actions.refreshRuntimeV3State(true);
       await loadAll();
       toast.ok("已开启新会话，后续消息将使用全新运行时上下文");
     } catch (e) {
@@ -1611,21 +1550,39 @@ export function FlowDetailView({
     });
   }, [detail?.artifacts]);
 
-  // 同步交付件总数角标到浏览器“交付件”标签上
+  // 同步交付件与原生变更计数角标（不支持原生 Diff 且无历史记录时纯函数过滤残留 diff 标签）
   useEffect(() => {
     const count = groupedArtifacts.length;
+    const diffCount = v3Actions.latestTurnDiffFileCount;
     setBrowserTabs((prev) => {
       let changed = false;
-      const next = prev.map((t) => {
-        if (t.id === "core:artifacts" && t.count !== count) {
+      const next: ContentBrowserTab[] = [];
+      for (const tab of prev) {
+        if (tab.id === "core:diff" && !v3Actions.canShowTurnDiff) {
           changed = true;
-          return { ...t, count };
+          continue;
         }
-        return t;
-      });
+        if (tab.id === "core:artifacts" && tab.count !== count) {
+          changed = true;
+          next.push({ ...tab, count });
+        } else if (tab.id === "core:diff" && tab.count !== diffCount) {
+          changed = true;
+          next.push({ ...tab, count: diffCount });
+        } else {
+          next.push(tab);
+        }
+      }
       return changed ? next : prev;
     });
-  }, [groupedArtifacts.length]);
+  }, [groupedArtifacts.length, v3Actions.canShowTurnDiff, v3Actions.latestTurnDiffFileCount]);
+
+  // 独立效应修正失效的 activeBrowserTabId（避免在 state updater 内嵌套 setState，空表安全回退 ""）
+  useEffect(() => {
+    if (!activeBrowserTabId) return;
+    if (!browserTabs.some((tab) => tab.id === activeBrowserTabId)) {
+      setActiveBrowserTabId(browserTabs[0]?.id ?? "");
+    }
+  }, [browserTabs, activeBrowserTabId]);
 
   const modalArtifactGroup = useMemo(() => {
     if (!artifactModalTarget) return null;
@@ -1958,7 +1915,7 @@ export function FlowDetailView({
         </>
       ) : (
         <>
-          <MessagesTimeline items={displayedOrchMessages} liveTurn={liveTurn} hostId={hostId} workspaceId={workspaceId} flowId={flowId} runtimeConfigs={runtimeConfigs} nativeSubagentRuns={sessionSnap.nativeSubagentRuns} onInspectSubagent={subagents.setInspectedSubagentId} onStopSubagent={subagents.stopSubagent} onEditHumanTurn={handleEditHumanTurn} onForkTurn={handleForkTurn} onUndoAssistantTurn={handleUndoAssistantTurn} onMessageLinkCopied={handleMessageLinkCopied} />
+          <MessagesTimeline items={displayedOrchMessages} liveTurn={liveTurn} hostId={hostId} workspaceId={workspaceId} flowId={flowId} runtimeConfigs={runtimeConfigs} nativeSubagentRuns={sessionSnap.nativeSubagentRuns} onInspectSubagent={subagents.setInspectedSubagentId} onStopSubagent={subagents.stopSubagent} onEditHumanTurn={v3Actions.availability.canEditHumanTurn ? v3Actions.requestEditHumanTurn : undefined} onForkTurn={v3Actions.availability.canFork ? v3Actions.handleForkTurn : undefined} onUndoAssistantTurn={v3Actions.availability.canRewind ? v3Actions.requestUndoAssistantTurn : undefined} checkpointByTranscriptId={v3Actions.checkpointGateMap} hasNativeSession={sessionSnap.hasNativeSession} onMessageLinkCopied={handleMessageLinkCopied} />
 
           <InlineApprovalDock hostId={hostId} workspaceId={workspaceId} approvals={detail.approvals} onResolved={loadAll} onOpenApprovalCenter={onOpenApprovals} onInspectSubagent={subagents.setInspectedSubagentId} />
 
@@ -1990,18 +1947,30 @@ export function FlowDetailView({
             isBusy={isOrchestratorBusy}
             activeNodes={runningChildNodeItems}
             onClickActiveNode={openNodeTraceTab}
-            queuedMessages={queuedMessages}
+            queuedMessages={queuedMessages} queueHeld={queueHeld}
             onInterrupt={(force) => handleInterrupt(force)}
             onQueueMessage={handleQueueMessage}
             onSteerMessage={handleSteerMessage}
-            onRemoveQueued={(id) =>
-              storeSetQueuedMessages(sessionKey, (prev) => prev.filter((q) => q.id !== id))
-            }
+            onRemoveQueued={v3Actions.handleRemoveQueued}
             onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
+            onResumeQueue={v3Actions.handleResumeQueue} onClearQueue={v3Actions.handleClearQueue}
+            onReorderQueued={v3Actions.handleReorderQueued} onUpdateQueued={v3Actions.handleUpdateQueued}
+            onEnqueueNativeFollowup={isTurnBusyForHook ? v3Actions.handleEnqueueNativeFollowup : undefined} onConfigureQueue={v3Actions.handleConfigureQueue}
+            configuringQueue={v3Actions.configuringQueue} nativeQueuedCount={v3Actions.nativeQueuedCount}
+            canShowTurnDiff={v3Actions.canShowTurnDiff} turnDiffOpen={browserOpen && activeBrowserTabId === "core:diff"}
+            turnDiffCount={v3Actions.latestTurnDiffFileCount} onOpenTurnDiff={() => openCoreBrowserTab("diff")}
             draftKey={`flow:${sessionKey}`}
             showHandoffPicker={willSwitchRuntime}
             handoffMode={handoffMode}
             onSelectHandoffMode={setHandoffMode}
+            contextUsage={sessionSnap.contextUsage} compactionStatus={sessionSnap.compactionStatus}
+            autoCompactionEnabled={sessionSnap.autoCompactionEnabled} compacting={v3Actions.compacting}
+            togglingAutoCompaction={v3Actions.togglingAutoCompaction} onCompactSession={v3Actions.handleCompactSession}
+            onToggleAutoCompaction={v3Actions.handleToggleAutoCompaction} stagedRewind={sessionSnap.stagedRewind}
+            stagedRewindBusy={v3Actions.stagedRewindBusy} onUnrevertStagedRewind={v3Actions.handleUnrevertStagedRewind}
+            onCommitStagedRewind={v3Actions.handleCommitStagedRewind} canAskSideQuestion={v3Actions.availability.canAskSideQuestion}
+            sideQuestionOpen={v3Actions.sideQuestionOpen} onToggleSideQuestion={v3Actions.toggleSideQuestion}
+            composerAnchorRef={composerAnchorRef}
           />
         </>
       )}
@@ -2357,6 +2326,16 @@ export function FlowDetailView({
         );
       }
 
+      case "diff":
+        return (
+          <TurnDiffSheet
+            variant="tab"
+            turnDiffs={sessionSnap.turnDiffs}
+            loading={v3Actions.turnDiffsLoading}
+            onRefresh={() => v3Actions.refreshTurnDiffs(false)}
+          />
+        );
+
       case "files":
         return (
           <WorkspaceFileTreePane
@@ -2440,6 +2419,12 @@ export function FlowDetailView({
             hostId={hostId}
             rootPath={effectiveRootPath}
             artifactCount={groupedArtifacts.length}
+            turnDiffCount={v3Actions.latestTurnDiffFileCount}
+            coreTabKinds={
+              v3Actions.canShowTurnDiff
+                ? ["canvas", "artifacts", "diff", "files", "terminal"]
+                : ["canvas", "artifacts", "files", "terminal"]
+            }
             traceNodes={traceNodes}
             pluginDrawerSlots={pluginDrawerSlots}
             onOpenCoreTab={(kind) =>
@@ -2926,6 +2911,9 @@ export function FlowDetailView({
           />
         </div>
       </Modal>
+
+      <RewindConfirmModal open={v3Actions.rewindModalOpen} rewindMode={v3Actions.availability.rewindMode} submitting={v3Actions.rewinding} onConfirm={v3Actions.confirmRewind} onClose={v3Actions.closeRewindModal} />
+      <SideQuestionPopover open={v3Actions.sideQuestionOpen} sideQuestionMode={v3Actions.availability.sideQuestionMode} flowId={flowId} initialPrompt={v3Actions.sideQuestionInitial} anchorRef={composerAnchorRef} onAsk={v3Actions.submitSideQuestion} onClose={v3Actions.closeSideQuestion} />
 
       {/* 插件斜杠命令多行输出展示 Modal */}
       <Modal

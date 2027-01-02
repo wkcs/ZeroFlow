@@ -11,8 +11,8 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::{oneshot, Mutex};
 use zf_contracts::model_catalog::strip_synthetic_extra_options;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, OptionUpdateOutcome, OptionValue, PermissionModeDescriptor, PermissionReply,
-    ToolPolicySpec, TurnTerminalEvent,
+    AgentEvent, CompactionPhase, CompactionStatusEvent, ContextUsageSnapshot, OptionUpdateOutcome,
+    OptionValue, PermissionModeDescriptor, PermissionReply, ToolPolicySpec, TurnTerminalEvent,
 };
 use zf_runtime_kit::acp_v3::EventHub;
 use zf_runtime_kit::proc::{kill_process_tree, SemVer};
@@ -58,6 +58,9 @@ pub(super) struct ActiveTurnState {
     pub(super) outstanding_prompts: HashSet<String>,
     pub(super) use_result_uuid_accounting: Option<bool>,
     pub(super) saw_local_or_compact_output: bool,
+    pub(super) saw_compaction_terminal: bool,
+    pub(super) is_compact_turn: bool,
+    pub(super) compaction_error: Option<String>,
     pub(super) streamed_text_by_scope: HashMap<Option<String>, bool>,
     pub(super) streamed_thinking_by_scope: HashMap<Option<String>, bool>,
     /// 若本轮由 `compact()` 触发，完成后通过此 oneshot 唤醒调用方。
@@ -72,6 +75,7 @@ impl ActiveTurnState {
     ) -> Self {
         let mut outstanding_prompts = HashSet::new();
         outstanding_prompts.insert(prompt_uuid);
+        let is_compact_turn = compact_done_tx.is_some();
         Self {
             turn_id,
             interrupted: false,
@@ -80,6 +84,9 @@ impl ActiveTurnState {
             outstanding_prompts,
             use_result_uuid_accounting: None,
             saw_local_or_compact_output: false,
+            saw_compaction_terminal: false,
+            is_compact_turn,
+            compaction_error: None,
             streamed_text_by_scope: HashMap::new(),
             streamed_thinking_by_scope: HashMap::new(),
             compact_done_tx,
@@ -110,6 +117,11 @@ pub(super) enum TurnOutcome {
 }
 
 pub(super) struct ClaudeWarmCore {
+    pub(super) binary: String,
+    pub(super) cwd: String,
+    pub(super) launch_env: Vec<(String, String)>,
+    pub(super) initial_resume_session_id: Option<String>,
+    pub(super) file_checkpointing_enabled: bool,
     pub(super) tool_policy: ToolPolicySpec,
     pub(super) root_blocks_bypass: bool,
     pub(super) stdin: Arc<Mutex<Option<ChildStdin>>>,
@@ -122,9 +134,18 @@ pub(super) struct ClaudeWarmCore {
     pub(super) hub: Arc<EventHub>,
     pub(super) alive: AtomicBool,
     pub(super) busy: AtomicBool,
+    pub(super) finishing_turn: AtomicBool,
+    pub(super) rewinding: AtomicBool,
     pub(super) closing: AtomicBool,
     pub(super) bound_session_id: std::sync::Mutex<Option<String>>,
     pub(super) cli_version: std::sync::Mutex<Option<SemVer>>,
+    pub(super) cached_auto_compact_window: std::sync::Mutex<Option<u64>>,
+    pub(super) last_context_window: AtomicU64,
+    pub(super) last_context_usage: std::sync::Mutex<Option<ContextUsageSnapshot>>,
+    pub(super) context_epoch: AtomicU64,
+    pub(super) last_refresh_epoch: AtomicU64,
+    pub(super) supports_get_context_usage: AtomicBool,
+    pub(super) recorded_checkpoints: std::sync::Mutex<HashSet<String>>,
     pub(super) active_turn: std::sync::Mutex<Option<ActiveTurnState>>,
     pub(super) pending_permissions: Mutex<HashMap<String, PendingPermissionEntry>>,
     pub(super) pending_user_inputs: Mutex<HashMap<String, PendingUserInputEntry>>,
@@ -236,6 +257,84 @@ impl ClaudeWarmCore {
         }
     }
 
+    /// 返回当前已绑定的 Claude 原生会话 ID；若尚未收到运行期 `session_id` 则回退至启动时的 `resume_session_id`。
+    pub(super) fn effective_session_id(&self) -> Option<String> {
+        self.bound_session_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| self.initial_resume_session_id.clone())
+    }
+
+    pub(super) fn cached_auto_compact_window(&self) -> Option<u64> {
+        *self
+            .cached_auto_compact_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn set_cached_auto_compact_window(&self, window: u64) {
+        if window == 0 {
+            return;
+        }
+        *self
+            .cached_auto_compact_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(window);
+    }
+
+    pub(super) fn last_context_usage_snapshot(&self) -> Option<ContextUsageSnapshot> {
+        self.last_context_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(super) fn set_last_context_usage_snapshot(&self, snap: ContextUsageSnapshot) {
+        if snap.context_window > 0 {
+            self.last_context_window
+                .store(snap.context_window, Ordering::SeqCst);
+        }
+        *self
+            .last_context_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(snap);
+    }
+
+    /// 清除压缩/回退前已过期的上下文用量快照（保留模型窗口上限 `last_context_window`），避免继承旧 `cache_*_tokens`。
+    pub(super) fn clear_last_context_usage_snapshot(&self) {
+        *self
+            .last_context_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(super) fn last_context_window(&self) -> Option<u64> {
+        let w = self.last_context_window.load(Ordering::SeqCst);
+        (w > 0).then_some(w)
+    }
+
+    pub(super) fn current_context_epoch(&self) -> u64 {
+        self.context_epoch.load(Ordering::SeqCst)
+    }
+
+    /// 递增上下文用量世代号（新轮次、压缩或回退时调用，用于丢弃异步在途的过期 `get_context_usage` 响应）。
+    pub(super) fn bump_context_epoch(&self) -> u64 {
+        self.context_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 去重登记已捕获的用户消息检查点 UUID；仅首次出现返回 `true`。
+    pub(super) fn record_checkpoint_once(&self, uuid: &str) -> bool {
+        let trimmed = uuid.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.recorded_checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(trimmed.to_string())
+    }
+
     pub(super) fn decrement_pending_perm_count(&self) {
         let _ = self
             .pending_permission_count
@@ -285,11 +384,44 @@ impl ClaudeWarmCore {
 
     /// 原子收口当前活跃轮次：撤回挂起交互、收口非 parked 孤儿子代理、`busy=false` 先于终态事件发射，
     /// 同时保持子进程与 stdin 存活以承接下一轮。
+    /// 在 `active_turn` 同一锁下置位/复位 `finishing_turn`，防止 `.await` 窗口内与 `RewindOpGuard` 发生 `busy` 覆写竞态。
     pub(super) async fn finish_active_turn(
         &self,
         expected_turn_id: Option<&str>,
         outcome: TurnOutcome,
     ) {
+        struct FinishingTurnGuard<'a> {
+            core: &'a ClaudeWarmCore,
+            released: bool,
+        }
+
+        impl<'a> FinishingTurnGuard<'a> {
+            fn release_now(mut self) {
+                self.release_inner();
+                self.released = true;
+            }
+
+            fn release_inner(&self) {
+                let guard = self
+                    .core
+                    .active_turn
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                self.core.finishing_turn.store(false, Ordering::SeqCst);
+                if guard.is_none() && !self.core.rewinding.load(Ordering::SeqCst) {
+                    self.core.busy.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+
+        impl Drop for FinishingTurnGuard<'_> {
+            fn drop(&mut self) {
+                if !self.released {
+                    self.release_inner();
+                }
+            }
+        }
+
         let taken = {
             let mut guard = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
             let matches = match (guard.as_ref(), expected_turn_id) {
@@ -298,6 +430,7 @@ impl ClaudeWarmCore {
                 (None, _) => false,
             };
             if matches {
+                self.finishing_turn.store(true, Ordering::SeqCst);
                 guard.take()
             } else {
                 None
@@ -305,6 +438,10 @@ impl ClaudeWarmCore {
         };
         let Some(mut turn) = taken else {
             return;
+        };
+        let finishing_guard = FinishingTurnGuard {
+            core: self,
+            released: false,
         };
 
         self.withdraw_pending_interactions(Some(&turn.turn_id)).await;
@@ -350,12 +487,39 @@ impl ClaudeWarmCore {
             self.hub.emit(ev);
         }
 
-        // 先置 busy=false 再发射终态事件，保证调用方收到 TurnCompleted 后立即 health_check 零竞态
-        self.busy.store(false, Ordering::SeqCst);
+        // 先在 active_turn 锁下原子复位 finishing_turn 并在无新轮次/无回退时置 busy=false，再发射终态事件
+        finishing_guard.release_now();
 
         if let Some(done_tx) = turn.compact_done_tx.take() {
-            let _ = match &error_msg {
-                Some(e) => done_tx.send(Err(e.clone())),
+            let compact_err = error_msg.clone().or_else(|| turn.compaction_error.clone());
+            if !turn.saw_compaction_terminal {
+                let comp_ev = match &compact_err {
+                    Some(e) => CompactionStatusEvent {
+                        phase: CompactionPhase::Failed,
+                        summary: None,
+                        error: Some(e.clone()),
+                        pre_tokens: None,
+                        post_tokens: None,
+                    },
+                    None if interrupted => CompactionStatusEvent {
+                        phase: CompactionPhase::Failed,
+                        summary: None,
+                        error: Some("会话压缩已中断".into()),
+                        pre_tokens: None,
+                        post_tokens: None,
+                    },
+                    None => CompactionStatusEvent {
+                        phase: CompactionPhase::Completed,
+                        summary: summary.clone(),
+                        error: None,
+                        pre_tokens: None,
+                        post_tokens: None,
+                    },
+                };
+                self.hub.emit(AgentEvent::CompactionStatus(comp_ev));
+            }
+            let _ = match compact_err {
+                Some(e) => done_tx.send(Err(e)),
                 None if interrupted => done_tx.send(Err("会话压缩已中断".into())),
                 None => done_tx.send(Ok(())),
             };

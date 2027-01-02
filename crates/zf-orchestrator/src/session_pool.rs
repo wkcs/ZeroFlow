@@ -346,6 +346,11 @@ impl PoolEventSubscription {
     pub async fn recv(&mut self) -> Option<PoolSessionEvent> {
         self.rx.recv().await
     }
+
+    /// 非阻塞尝试消费一条已入队事件，供 `compact` 等短操作收尾排空缓冲帧。
+    pub fn try_recv(&mut self) -> Result<PoolSessionEvent, mpsc::error::TryRecvError> {
+        self.rx.try_recv()
+    }
 }
 
 impl Drop for PoolEventSubscription {
@@ -1222,6 +1227,68 @@ impl WarmSessionPool {
             .filter(|(k, e)| k.flow_id == flow_id && !e.dispatcher.is_stream_ended())
             .map(|(k, e)| (k.clone(), Arc::clone(&e.session)))
             .collect()
+    }
+
+    /// 仅读取指定池键当前存活的会话句柄与代际（不改变 `busy` 标志、不抢占事件订阅，供 `/btw`、队列与 Diff 查询安全复用）。
+    pub fn live_session_for_key(&self, key: &SessionPoolKey) -> Option<(Arc<AgentSession>, u64)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entries
+            .get(key)
+            .filter(|e| !e.dispatcher.is_stream_ended())
+            .map(|e| (Arc::clone(&e.session), e.generation))
+    }
+
+    /// 查询指定池键当前存活会话绑定的厂商会话 ID（不存在或流已结束时返回 `None`）。
+    pub fn live_session_bound_id(&self, key: &SessionPoolKey) -> Option<String> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entries
+            .get(key)
+            .filter(|e| !e.dispatcher.is_stream_ended())
+            .and_then(|e| {
+                e.dispatcher
+                    .bound_vendor_session_id()
+                    .or_else(|| e.bound_vendor_session_id.clone())
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 尝试以独占方式借出指定池键上处于空闲态的存活热会话（供原生 `compact` / `rewind` 等需独占事件流的运维操作使用）。
+    /// - `Ok(Some(handle))`：成功占坑（`busy = true`），调用方结束后必须调用 `finish_turn` 或 `evict_generation`；
+    /// - `Ok(None)`：热池暂无该键存活条目，调用方应转入冷态暖启；
+    /// - `Err(msg)`：该热会话当前正处于运行中回合，拒绝抢占。
+    pub fn claim_idle_session_for_op(
+        &self,
+        key: &SessionPoolKey,
+    ) -> Result<Option<PooledSessionHandle>, String> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.entries.get_mut(key) else {
+            return Ok(None);
+        };
+        if entry.dispatcher.is_stream_ended() {
+            return Ok(None);
+        }
+        if entry.busy {
+            return Err(format!(
+                "热会话 `{}:{}:{}` 正在执行回合，请等待当前回合完成后重试",
+                key.flow_id, key.channel_scope, key.runtime_id
+            ));
+        }
+        entry.busy = true;
+        entry.last_active_at = Instant::now();
+        entry.activity_seq = entry.activity_seq.wrapping_add(1);
+        Ok(Some(PooledSessionHandle {
+            key: key.clone(),
+            generation: entry.generation,
+            stage_fingerprint: entry.stage_fingerprint.clone(),
+            reused: true,
+            session: Arc::clone(&entry.session),
+            token_id: entry.token_id.clone(),
+            stage_dir: entry.stage_dir.clone(),
+            dispatcher: Arc::clone(&entry.dispatcher),
+        }))
     }
 
     /// 若目标槽位存在空闲会话且其已生效选项与新 `SessionOpenSpec` 存在差异：

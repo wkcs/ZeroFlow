@@ -20,11 +20,13 @@ import {
 } from "../components/worktree/WorktreeSessionBadge";
 import { ChatComposer } from "../components/chat/ChatComposer";
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
-import {
-  MessagesTimeline,
-  type UndoAssistantPayload,
-} from "../components/chat/MessagesTimeline";
+import { MessagesTimeline } from "../components/chat/MessagesTimeline";
+import { RewindConfirmModal } from "../components/chat/RewindConfirmModal";
+import { shouldAutoDrainQueuedMessages } from "../components/chat/runtimeV3Capabilities";
+import { SideQuestionPopover } from "../components/chat/SideQuestionPopover";
 import { SubagentDetailDrawer } from "../components/chat/SubagentDetailDrawer";
+import { TurnDiffSheet } from "../components/chat/TurnDiffSheet";
+import { useFlowRuntimeV3Actions } from "../components/chat/useFlowRuntimeV3Actions";
 import { useFlowSubagents } from "../components/chat/useFlowSubagents";
 import {
   deriveLastActiveRuntimeId,
@@ -46,6 +48,8 @@ import {
   setOptimisticHuman as storeSetOptimisticHuman,
   setOrchestratorLiveTurn,
   setQueuedMessages as storeSetQueuedMessages,
+  storeClearQueuedMessages,
+  storeSetQueueHeld,
   useFlowRuntimeSelection,
   useFlowSession,
 } from "../components/chat/flowSessionStore";
@@ -102,6 +106,8 @@ interface Props {
   onOpenApprovals?: () => void;
   /** 会话绑定的 Worktree 状态或目录发生变更时通知外层刷新侧栏与列表 */
   onWorktreeChanged?: () => void;
+  /** 从某轮回复创建原生对话分支后通知外层更新列表并切换至新分支 */
+  onFlowForked?: (flow: FlowRecord, hostId: HostId) => void;
 }
 
 const RIGHT_PANE_WIDTH_STORAGE_KEY = "zeroflow.plainChat.browserWidth.v1";
@@ -132,6 +138,7 @@ export function PlainChatView({
   onOpenRemoteSettings,
   onOpenApprovals,
   onWorktreeChanged,
+  onFlowForked,
 }: Props) {
   const sessionKey = useMemo(() => makeFlowSessionKey(hostId, flowId), [hostId, flowId]);
   const hostApi = useMemo(() => api.forHost(hostId), [hostId]);
@@ -145,6 +152,7 @@ export function PlainChatView({
   const optimisticHumanEntry = sessionSnap.optimisticHuman;
   const isSending = sessionSnap.sending;
   const queuedMessages = sessionSnap.queuedMessages;
+  const queueHeld = sessionSnap.queueHeld;
 
   const [detail, setDetail] = useState<FlowDetail | null>(null);
   const [messages, setMessages] = useState<TranscriptItemRecord[]>(
@@ -215,6 +223,27 @@ export function PlainChatView({
   const pluginExtReqSeqRef = useRef(0);
   const [pluginCmdResult, setPluginCmdResult] = useState<ExecutePluginCommandResult | null>(null);
   const isTurnBusyForHook = Boolean(liveTurn) || Boolean(detail?.orchestrator_busy) || isSending;
+  const composerAnchorRef = useRef<HTMLDivElement | null>(null);
+  const loadAllRef = useRef<() => Promise<void>>(async () => {});
+  const sendChatRef = useRef<
+    (payload: { text: string; attachments: ChatAttachment[] }) => Promise<void>
+  >(async () => {});
+  const v3Actions = useFlowRuntimeV3Actions({
+    hostId,
+    hostApi,
+    hostPhase,
+    workspaceId,
+    flowId,
+    sessionKey,
+    runtimeConfigs,
+    runtimeChoice,
+    sessionSnap,
+    isBusy: isTurnBusyForHook,
+    onReloadSession: () => loadAllRef.current(),
+    onRestoreDraft: setRestoredDraft,
+    onResendEdited: (payload) => sendChatRef.current(payload),
+    onFlowForked,
+  });
   const {
     modelOptionPreferences,
     mergedProviderCommands,
@@ -233,7 +262,13 @@ export function PlainChatView({
     probedCommands: providerCommands,
     pluginCommands,
     isBusy: isTurnBusyForHook,
+    capabilities: v3Actions.activeCapabilities,
+    hasNativeSession: sessionSnap.hasNativeSession,
+    hasTurnDiffs: sessionSnap.turnDiffs.length > 0,
     onPluginCommandResult: setPluginCmdResult,
+    onCompactSession: v3Actions.handleCompactSession,
+    onOpenSideQuestion: v3Actions.openSideQuestion,
+    onOpenTurnDiff: v3Actions.openTurnDiffDrawer,
   });
 
   useEffect(() => {
@@ -274,7 +309,6 @@ export function PlainChatView({
   const activeSessionKeyRef = useRef(sessionKey);
   const loadSeqRef = useRef(0);
   const detailRef = useRef<FlowDetail | null>(null);
-  const interruptedByUserRef = useRef(false);
   const stoppingRef = useRef(false);
 
   useEffect(() => {
@@ -295,6 +329,7 @@ export function PlainChatView({
       hostApi.getFlowDetail(workspaceId, flowId),
       hostApi.listTranscripts(flowId, "orchestrator"),
       refreshSubagents(),
+      v3Actions.refreshRuntimeV3State(false),
     ]);
     if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
     if (orchRes.status === "fulfilled") {
@@ -316,7 +351,8 @@ export function PlainChatView({
         clearOrchestratorLiveTurn(reqKey);
       }
     }
-  }, [hostApi, sessionKey, workspaceId, flowId, refreshSubagents]);
+  }, [hostApi, sessionKey, workspaceId, flowId, refreshSubagents, v3Actions.refreshRuntimeV3State]);
+  loadAllRef.current = loadAll;
 
   useEffect(() => {
     if (hostPhase === "connected") {
@@ -453,7 +489,7 @@ export function PlainChatView({
       attachments: ChatAttachment[];
       slashCommand?: string;
     }) => {
-      interruptedByUserRef.current = false;
+      storeSetQueueHeld(sessionKey, false);
       const cleanMessage = (text || (slashCommand ?? "")).trim();
       const uploads = toAttachmentUploads(attachments);
       const anchorId = latestTranscriptId(messages);
@@ -555,22 +591,30 @@ export function PlainChatView({
     },
     [hostApi, sessionKey, workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, willSwitchRuntime, handoffMode, loadAll, loadRuntimeCommands, messages]
   );
+  sendChatRef.current = handleSendChat;
 
-  // 回合结束后自动发送排队消息
+  // 回合结束后自动发送排队消息（`queueHeld === true` 时严格暂停，等待用户显式恢复）
   const isBusy = Boolean(liveTurn) || Boolean(detail?.orchestrator_busy) || isSending;
   useEffect(() => {
-    if (isBusy || isSending || queuedMessages.length === 0 || interruptedByUserRef.current) {
+    if (
+      !shouldAutoDrainQueuedMessages({
+        isBusy,
+        isSending,
+        queueHeld,
+        queuedCount: queuedMessages.length,
+      })
+    ) {
       return;
     }
     const [nextItem, ...rest] = queuedMessages;
     storeSetQueuedMessages(sessionKey, rest);
     void handleSendChat({ text: nextItem.text, attachments: nextItem.attachments });
-  }, [sessionKey, isBusy, isSending, queuedMessages, handleSendChat]);
+  }, [sessionKey, isBusy, isSending, queuedMessages, queueHeld, handleSendChat]);
 
   const handleInterrupt = async (force = false) => {
     if (!force && stoppingRef.current) return;
     stoppingRef.current = true;
-    interruptedByUserRef.current = true;
+    storeSetQueueHeld(sessionKey, true);
     try {
       await hostApi.interruptOrchestrator(workspaceId, flowId, force);
       clearOrchestratorLiveTurn(sessionKey);
@@ -583,103 +627,8 @@ export function PlainChatView({
     }
   };
 
-  const hydrateAttachmentsForResend = useCallback(
-    async (atts: ChatAttachment[]): Promise<ChatAttachment[]> => {
-      if (atts.length === 0) return [];
-      const out: ChatAttachment[] = [];
-      for (const att of atts) {
-        if (att.dataBase64) {
-          out.push(att);
-          continue;
-        }
-        if (att.relative_path) {
-          try {
-            const loaded = await hostApi.getChatAttachment(workspaceId, flowId, att.relative_path);
-            if (loaded.encoding === "base64") {
-              out.push({
-                ...att,
-                dataBase64: loaded.content,
-                thumbnail_data_url:
-                  att.thumbnail_data_url ??
-                  (loaded.mime.startsWith("image/")
-                    ? `data:${loaded.mime};base64,${loaded.content}`
-                    : undefined),
-              });
-              continue;
-            }
-            if (loaded.encoding === "utf8") {
-              const bytes = new TextEncoder().encode(loaded.content);
-              let bin = "";
-              for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-              out.push({
-                ...att,
-                dataBase64: btoa(bin),
-                textPreview: loaded.content,
-              });
-              continue;
-            }
-          } catch {
-            // ignore missing attachment and drop it from resend
-          }
-        }
-      }
-      return out;
-    },
-    [hostApi, workspaceId, flowId]
-  );
-
-  const handleEditHumanTurn = useCallback(
-    async (transcriptItemId: number, newText: string, attachments: ChatAttachment[]) => {
-      interruptedByUserRef.current = true;
-      try {
-        const hydrated = await hydrateAttachmentsForResend(attachments);
-        await hostApi.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId);
-        storeSetQueuedMessages(sessionKey, []);
-        await loadAll();
-        await handleSendChat({ text: newText, attachments: hydrated });
-      } catch (e) {
-        toast.err(String(e));
-      }
-    },
-    [hostApi, sessionKey, workspaceId, flowId, hydrateAttachmentsForResend, loadAll, handleSendChat]
-  );
-
-  const handleUndoAssistantTurn = useCallback(
-    async ({ assistantTurnId, nextTurnId, prevHumanTurn }: UndoAssistantPayload) => {
-      interruptedByUserRef.current = true;
-      try {
-        if (nextTurnId !== null) {
-          const deleted = await hostApi.revertOrchestratorTurn(workspaceId, flowId, nextTurnId);
-          storeSetQueuedMessages(sessionKey, []);
-          toast.ok(`已回退到此回复状态（移除后续 ${deleted} 条记录）`);
-          await loadAll();
-          return;
-        }
-        if (prevHumanTurn) {
-          const hydrated = await hydrateAttachmentsForResend(prevHumanTurn.attachments);
-          await hostApi.revertOrchestratorTurn(workspaceId, flowId, prevHumanTurn.id);
-          storeSetQueuedMessages(sessionKey, []);
-          setRestoredDraft({
-            id: Date.now(),
-            text: prevHumanTurn.content,
-            attachments: hydrated,
-          });
-          toast.ok("已撤回本轮对话，原消息已放回输入框");
-          await loadAll();
-          return;
-        }
-        await hostApi.revertOrchestratorTurn(workspaceId, flowId, assistantTurnId);
-        storeSetQueuedMessages(sessionKey, []);
-        toast.ok("已撤回该回复");
-        await loadAll();
-      } catch (e) {
-        toast.err(String(e));
-      }
-    },
-    [hostApi, sessionKey, workspaceId, flowId, hydrateAttachmentsForResend, loadAll]
-  );
-
   const handleQueueMessage = (payload: { text: string; attachments: ChatAttachment[] }) => {
+    storeSetQueueHeld(sessionKey, false);
     storeSetQueuedMessages(sessionKey, (prev) => [
       ...prev,
       {
@@ -692,7 +641,7 @@ export function PlainChatView({
   };
 
   const handleSteerMessage = async (payload: { text: string; attachments: ChatAttachment[] }) => {
-    interruptedByUserRef.current = false;
+    storeSetQueueHeld(sessionKey, false);
     if (!detailRef.current?.orchestrator_busy && !getFlowSessionSnapshot(sessionKey).sending) {
       await handleSendChat(payload);
       return;
@@ -743,7 +692,8 @@ export function PlainChatView({
   const handleClearSession = async () => {
     try {
       await hostApi.clearOrchestratorSession(workspaceId, flowId);
-      storeSetQueuedMessages(sessionKey, []);
+      storeClearQueuedMessages(sessionKey);
+      await v3Actions.refreshRuntimeV3State(true);
       await loadAll();
       toast.ok("已开启新会话，后续消息将使用全新运行时上下文");
     } catch (e) {
@@ -987,8 +937,19 @@ export function PlainChatView({
               nativeSubagentRuns={sessionSnap.nativeSubagentRuns}
               onInspectSubagent={setInspectedSubagentId}
               onStopSubagent={stopSubagent}
-              onEditHumanTurn={handleEditHumanTurn}
-              onUndoAssistantTurn={handleUndoAssistantTurn}
+              onEditHumanTurn={
+                v3Actions.availability.canEditHumanTurn
+                  ? v3Actions.requestEditHumanTurn
+                  : undefined
+              }
+              onForkTurn={v3Actions.availability.canFork ? v3Actions.handleForkTurn : undefined}
+              onUndoAssistantTurn={
+                v3Actions.availability.canRewind
+                  ? v3Actions.requestUndoAssistantTurn
+                  : undefined
+              }
+              checkpointByTranscriptId={v3Actions.checkpointGateMap}
+              hasNativeSession={sessionSnap.hasNativeSession}
             />
             <InlineApprovalDock
               hostId={hostId}
@@ -1018,6 +979,15 @@ export function PlainChatView({
                 onClose={() => setInspectedSubagentId(null)}
               />
             )}
+            <TurnDiffSheet
+              variant="drawer"
+              open={v3Actions.turnDiffDrawerOpen}
+              portalContainer={drawerPortalEl}
+              turnDiffs={sessionSnap.turnDiffs}
+              loading={v3Actions.turnDiffsLoading}
+              onRefresh={() => v3Actions.refreshTurnDiffs(false)}
+              onClose={v3Actions.closeTurnDiffDrawer}
+            />
             <ChatComposer
               hostId={hostId}
               workspaceId={workspaceId}
@@ -1045,17 +1015,43 @@ export function PlainChatView({
               restoredDraft={restoredDraft}
               isBusy={isBusy}
               queuedMessages={queuedMessages}
+              queueHeld={queueHeld}
               onInterrupt={(force) => handleInterrupt(force)}
               onQueueMessage={handleQueueMessage}
               onSteerMessage={handleSteerMessage}
-              onRemoveQueued={(id) =>
-                storeSetQueuedMessages(sessionKey, (prev) => prev.filter((q) => q.id !== id))
-              }
+              onRemoveQueued={v3Actions.handleRemoveQueued}
               onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
+              onResumeQueue={v3Actions.handleResumeQueue}
+              onClearQueue={v3Actions.handleClearQueue}
+              onReorderQueued={v3Actions.handleReorderQueued}
+              onUpdateQueued={v3Actions.handleUpdateQueued}
+              onEnqueueNativeFollowup={v3Actions.handleEnqueueNativeFollowup}
+              onConfigureQueue={v3Actions.handleConfigureQueue}
+              configuringQueue={v3Actions.configuringQueue}
+              nativeQueuedCount={v3Actions.nativeQueuedCount}
+              canShowTurnDiff={v3Actions.canShowTurnDiff}
+              turnDiffOpen={v3Actions.turnDiffDrawerOpen}
+              turnDiffCount={v3Actions.latestTurnDiffFileCount}
+              onOpenTurnDiff={v3Actions.toggleTurnDiffDrawer}
               draftKey={`plain:${sessionKey}`}
               showHandoffPicker={willSwitchRuntime}
               handoffMode={handoffMode}
               onSelectHandoffMode={setHandoffMode}
+              contextUsage={sessionSnap.contextUsage}
+              compactionStatus={sessionSnap.compactionStatus}
+              autoCompactionEnabled={sessionSnap.autoCompactionEnabled}
+              compacting={v3Actions.compacting}
+              togglingAutoCompaction={v3Actions.togglingAutoCompaction}
+              onCompactSession={v3Actions.handleCompactSession}
+              onToggleAutoCompaction={v3Actions.handleToggleAutoCompaction}
+              stagedRewind={sessionSnap.stagedRewind}
+              stagedRewindBusy={v3Actions.stagedRewindBusy}
+              onUnrevertStagedRewind={v3Actions.handleUnrevertStagedRewind}
+              onCommitStagedRewind={v3Actions.handleCommitStagedRewind}
+              canAskSideQuestion={v3Actions.availability.canAskSideQuestion}
+              sideQuestionOpen={v3Actions.sideQuestionOpen}
+              onToggleSideQuestion={v3Actions.toggleSideQuestion}
+              composerAnchorRef={composerAnchorRef}
             />
           </div>
         </Sheet>
@@ -1126,6 +1122,24 @@ export function PlainChatView({
           />
         </Sheet>
       )}
+
+      <RewindConfirmModal
+        open={v3Actions.rewindModalOpen}
+        rewindMode={v3Actions.availability.rewindMode}
+        submitting={v3Actions.rewinding}
+        onConfirm={v3Actions.confirmRewind}
+        onClose={v3Actions.closeRewindModal}
+      />
+
+      <SideQuestionPopover
+        open={v3Actions.sideQuestionOpen}
+        sideQuestionMode={v3Actions.availability.sideQuestionMode}
+        flowId={flowId}
+        initialPrompt={v3Actions.sideQuestionInitial}
+        anchorRef={composerAnchorRef}
+        onAsk={v3Actions.submitSideQuestion}
+        onClose={v3Actions.closeSideQuestion}
+      />
 
       {/* 插件斜杠命令多行输出展示 Modal */}
       <Modal

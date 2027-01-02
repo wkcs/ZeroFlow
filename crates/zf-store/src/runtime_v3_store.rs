@@ -1,15 +1,17 @@
 //! 多运行时适配 v3 存储扩展：原生子代理追踪、会话级权限授权、CAS 审批裁决与会话运行选项更新。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use zf_contracts::model::{ApprovalStatus, ApprovalVerdict};
 use zf_contracts::model_catalog::SYNTHETIC_OPTION_PREFIX;
 use zf_contracts::reasoning::canonical_model_memory_key;
 
-use crate::store::{FlowRecord, Store, StoreError};
+use crate::store::{
+    FlowRecord, RuntimeHandleEntry, SessionRuntimeBindingRecord, Store, StoreError,
+};
 
 /// 为 `FlowRecord` 提供与 SQLite 表默认列一致的默认值，避免调用方和测试夹具重复手写大量可选空字段。
 impl Default for FlowRecord {
@@ -40,6 +42,96 @@ impl Default for FlowRecord {
             updated_at: String::new(),
         }
     }
+}
+
+/// 为 `RuntimeHandleEntry` 提供默认值，便于结构化初始化并避免扩展可选字段时大面积修改调用点。
+impl Default for RuntimeHandleEntry {
+    fn default() -> Self {
+        Self {
+            vendor_session_id: String::new(),
+            synced_transcript_id: 0,
+            model_id: None,
+            bound_at: String::new(),
+            last_input_tokens: None,
+            account_fingerprint: None,
+            agent_id: None,
+            context_usage: None,
+            auto_compaction_enabled: None,
+            queue_steering_mode: None,
+            queue_followup_mode: None,
+            staged_rewind: None,
+        }
+    }
+}
+
+/// 持久化于会话运行时句柄中的原生上下文占用快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredContextUsage {
+    pub used_tokens: u64,
+    pub context_window: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_window: Option<u64>,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakdown_json: Option<String>,
+    pub updated_at: String,
+}
+
+/// 两阶段原生回滚的持久化暂存状态（供支持 `stage/unrevert/commit` 的运行时跨重启恢复）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedRewindState {
+    pub target_transcript_id: i64,
+    pub checkpoint_id: String,
+    pub revert_files: bool,
+    pub staged_at: String,
+}
+
+/// 持久化于 `transcript_items.metadata_json.native_checkpoint` 的运行时原生回滚/分叉锚点。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredNativeCheckpoint {
+    pub runtime_id: String,
+    pub checkpoint_id: String,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<u32>,
+    #[serde(default)]
+    pub includes_files: bool,
+}
+
+/// 持久化于 `turn_diffs` 表的运行时原生轮次/会话 Diff 快照记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnDiffRecord {
+    pub flow_id: String,
+    pub scope_key: String,
+    pub turn_id: String,
+    pub runtime_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_diff: Option<String>,
+    /// 对应 `FileDiffEntry` 数组的 JSON 字符串。
+    pub files_json: String,
+    #[serde(default)]
+    pub is_cumulative: bool,
+    pub updated_at: String,
+}
+
+/// 对 `RuntimeHandleEntry` 中 v3 扩展状态的局部补丁（仅用于进程内更新，不参与序列化）：
+/// - `None`：保持既有值不变；
+/// - `Some(Some(v))`：写入新值；
+/// - `Some(None)`：显式清空为 `None`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeHandleV3Patch {
+    pub context_usage: Option<Option<StoredContextUsage>>,
+    pub auto_compaction_enabled: Option<Option<bool>>,
+    pub queue_steering_mode: Option<Option<String>>,
+    pub queue_followup_mode: Option<Option<String>>,
+    pub staged_rewind: Option<Option<StagedRewindState>>,
 }
 
 /// 原生子代理执行记录（对应 `subagent_runs` 表）。
@@ -165,6 +257,24 @@ pub(crate) fn ensure_flow_v3_schema(
         )",
         [],
     )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS turn_diffs (
+            flow_id TEXT NOT NULL,
+            scope_key TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            runtime_id TEXT NOT NULL,
+            unified_diff TEXT,
+            files_json TEXT NOT NULL,
+            is_cumulative INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (flow_id, scope_key, turn_id)
+        )",
+        [],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_turn_diffs_flow_scope ON turn_diffs(flow_id, scope_key, updated_at)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -207,6 +317,97 @@ fn row_to_model_option_preference(
         extra_options: parse_extra_options_json(extra_json.as_deref()),
         updated_at: row.get(4)?,
     })
+}
+
+const TURN_DIFF_SELECT_COLS: &str =
+    "flow_id, scope_key, turn_id, runtime_id, unified_diff, files_json, is_cumulative, updated_at";
+
+fn row_to_turn_diff_with_rowid(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(i64, TurnDiffRecord)> {
+    Ok((
+        row.get(0)?,
+        TurnDiffRecord {
+            flow_id: row.get(1)?,
+            scope_key: row.get(2)?,
+            turn_id: row.get(3)?,
+            runtime_id: row.get(4)?,
+            unified_diff: row.get(5)?,
+            files_json: row.get(6)?,
+            is_cumulative: row.get::<_, i64>(7)? != 0,
+            updated_at: row.get(8)?,
+        },
+    ))
+}
+
+/// 解析 RFC3339 时间戳为 UTC 瞬间；用于构造严格全序排序键与阈值比较。
+fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+/// 校验并归一化 `turn_diffs.files_json`：空串回退为 `"[]"`，非合法 JSON 数组直接拒绝。
+fn validate_turn_diff_files_json(raw: &str) -> Result<String, StoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("[]".to_string());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed)?;
+    if !parsed.is_array() {
+        return Err(StoreError::Serde(serde::de::Error::custom(
+            "turn_diffs.files_json 必须为 JSON 数组",
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 从 `transcript_items.metadata_json` 安全提取 `native_checkpoint` 对象。
+fn extract_native_checkpoint(metadata_json: &str) -> Option<StoredNativeCheckpoint> {
+    let parsed: serde_json::Value = serde_json::from_str(metadata_json).ok()?;
+    let cp_val = parsed.as_object()?.get("native_checkpoint")?;
+    if cp_val.is_null() {
+        return None;
+    }
+    serde_json::from_value::<StoredNativeCheckpoint>(cp_val.clone()).ok()
+}
+
+/// 在事务内按批删除指定 `(flow_id, scope_key)` 下的 `turn_id` 列表。
+fn delete_turn_diffs_by_ids_conn(
+    conn: &Connection,
+    flow_id: &str,
+    scope_key: &str,
+    turn_ids: &[String],
+) -> Result<usize, StoreError> {
+    let deduped: Vec<&str> = turn_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if deduped.is_empty() {
+        return Ok(0);
+    }
+    let mut total_deleted = 0usize;
+    for chunk in deduped.chunks(500) {
+        let placeholders = (0..chunk.len())
+            .map(|idx| format!("?{}", idx + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "DELETE FROM turn_diffs WHERE flow_id = ?1 AND scope_key = ?2 AND turn_id IN ({placeholders})"
+        );
+        let mut bind_values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 2);
+        bind_values.push(&flow_id);
+        bind_values.push(&scope_key);
+        for tid in chunk {
+            bind_values.push(tid);
+        }
+        total_deleted += conn.execute(&sql, rusqlite::params_from_iter(bind_values))?;
+    }
+    Ok(total_deleted)
 }
 
 const SUBAGENT_RUN_SELECT_COLS: &str = "subagent_id, flow_id, parent_turn_id, parent_subagent_id, parent_call_id, runtime_id, model_id, reasoning_effort, title, description, role_label, status, current_action, summary, error, input_tokens, output_tokens, tool_calls_count, started_at, updated_at, finished_at";
@@ -839,6 +1040,402 @@ impl Store {
         let parsed_status = parse_approval_status_str(status)?;
         let parsed_verdict: ApprovalVerdict = serde_json::from_str(verdict_json)?;
         self.try_resolve_approval_cas_typed(approval_id, parsed_status, &parsed_verdict)
+    }
+
+    /// 在单个 `Immediate` 事务内执行会话硬边界重置：自增 `context_epoch`、清空句柄与待消费切换意图，
+    /// 并同步清理该 `(flow_id, scope_key)` 下的 `turn_diffs`。
+    pub(crate) fn reset_session_runtime_epoch_tx(
+        &self,
+        flow_id: &str,
+        scope_key: &str,
+    ) -> Result<SessionRuntimeBindingRecord, StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(Option<String>, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT active_runtime_id, active_model_id, context_epoch
+                 FROM session_runtime_bindings
+                 WHERE flow_id = ?1 AND scope_key = ?2",
+                params![flow_id, scope_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let (active_runtime_id, active_model_id, prev_epoch) = match existing {
+            Some((rt, model, epoch)) => (rt, model, epoch.max(1) as u64),
+            None => (None, None, 1u64),
+        };
+        let next_epoch = prev_epoch.saturating_add(1);
+        tx.execute(
+            "INSERT INTO session_runtime_bindings (
+                flow_id, scope_key, active_runtime_id, active_model_id,
+                context_epoch, handles_json, pending_handoff_json, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, '{}', NULL, ?6)
+             ON CONFLICT(flow_id, scope_key) DO UPDATE SET
+                active_runtime_id = excluded.active_runtime_id,
+                active_model_id = excluded.active_model_id,
+                context_epoch = excluded.context_epoch,
+                handles_json = excluded.handles_json,
+                pending_handoff_json = excluded.pending_handoff_json,
+                updated_at = excluded.updated_at",
+            params![
+                flow_id,
+                scope_key,
+                active_runtime_id,
+                active_model_id,
+                next_epoch as i64,
+                now,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM turn_diffs WHERE flow_id = ?1 AND scope_key = ?2",
+            params![flow_id, scope_key],
+        )?;
+        tx.commit()?;
+        Ok(SessionRuntimeBindingRecord {
+            flow_id: flow_id.to_string(),
+            scope_key: scope_key.to_string(),
+            active_runtime_id,
+            active_model_id,
+            context_epoch: next_epoch,
+            handles: BTreeMap::new(),
+            pending_handoff: None,
+            updated_at: now,
+        })
+    }
+
+    /// 原子更新指定 `(flow_id, scope_key, runtime_id)` 会话句柄中的 Phase 3A 扩展状态字段。
+    ///
+    /// 若会话绑定或目标运行时句柄尚不存在，返回 `Ok(None)`；更新成功返回落库后的最新 `RuntimeHandleEntry`。
+    pub fn update_runtime_handle_v3_state(
+        &self,
+        flow_id: &str,
+        scope_key: &str,
+        runtime_id: &str,
+        patch: &RuntimeHandleV3Patch,
+    ) -> Result<Option<RuntimeHandleEntry>, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let handles_json: Option<String> = tx
+            .query_row(
+                "SELECT handles_json FROM session_runtime_bindings WHERE flow_id = ?1 AND scope_key = ?2",
+                params![flow_id, scope_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw_handles) = handles_json else {
+            return Ok(None);
+        };
+        let mut handles: BTreeMap<String, RuntimeHandleEntry> =
+            serde_json::from_str(&raw_handles)?;
+        let Some(entry) = handles.get_mut(runtime_id) else {
+            return Ok(None);
+        };
+
+        if let Some(usage_opt) = &patch.context_usage {
+            entry.context_usage = usage_opt.clone();
+            if let Some(usage) = usage_opt {
+                if usage.used_tokens > 0 {
+                    entry.last_input_tokens = Some(usage.used_tokens);
+                }
+            }
+        }
+        if let Some(auto_opt) = patch.auto_compaction_enabled {
+            entry.auto_compaction_enabled = auto_opt;
+        }
+        if let Some(steer_opt) = &patch.queue_steering_mode {
+            entry.queue_steering_mode = norm_opt(steer_opt.as_deref()).map(str::to_string);
+        }
+        if let Some(follow_opt) = &patch.queue_followup_mode {
+            entry.queue_followup_mode = norm_opt(follow_opt.as_deref()).map(str::to_string);
+        }
+        if let Some(staged_opt) = &patch.staged_rewind {
+            entry.staged_rewind = staged_opt.clone();
+        }
+
+        let updated_entry = entry.clone();
+        let next_handles_json = serde_json::to_string(&handles)?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE session_runtime_bindings
+             SET handles_json = ?3, updated_at = ?4
+             WHERE flow_id = ?1 AND scope_key = ?2",
+            params![flow_id, scope_key, next_handles_json, now],
+        )?;
+        tx.commit()?;
+        Ok(Some(updated_entry))
+    }
+
+    /// 幂等写入或覆盖一条运行时原生轮次/会话 Diff 快照（主键为 `(flow_id, scope_key, turn_id)`）。
+    pub fn upsert_turn_diff(&self, rec: &TurnDiffRecord) -> Result<(), StoreError> {
+        let flow_id = rec.flow_id.trim();
+        let scope_key = rec.scope_key.trim();
+        let turn_id = rec.turn_id.trim();
+        let runtime_id = rec.runtime_id.trim();
+        if flow_id.is_empty()
+            || scope_key.is_empty()
+            || turn_id.is_empty()
+            || runtime_id.is_empty()
+        {
+            return Err(StoreError::Serde(serde::de::Error::custom(
+                "turn_diffs 主键字段（flow_id/scope_key/turn_id/runtime_id）不能为空",
+            )));
+        }
+        let files_json = validate_turn_diff_files_json(&rec.files_json)?;
+        let updated_at = if rec.updated_at.trim().is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            rec.updated_at.trim().to_string()
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO turn_diffs (
+                flow_id, scope_key, turn_id, runtime_id,
+                unified_diff, files_json, is_cumulative, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(flow_id, scope_key, turn_id) DO UPDATE SET
+                runtime_id = excluded.runtime_id,
+                unified_diff = excluded.unified_diff,
+                files_json = excluded.files_json,
+                is_cumulative = excluded.is_cumulative,
+                updated_at = excluded.updated_at",
+            params![
+                flow_id,
+                scope_key,
+                turn_id,
+                runtime_id,
+                rec.unified_diff,
+                files_json,
+                i64::from(rec.is_cumulative),
+                updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 列出指定 Flow（及可选作用域）下的全部原生 `turn_diffs` 快照，按时间戳升序返回。
+    pub fn list_turn_diffs(
+        &self,
+        flow_id: &str,
+        scope_key: Option<&str>,
+    ) -> Result<Vec<TurnDiffRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut indexed: Vec<(i64, TurnDiffRecord)> = Vec::new();
+        if let Some(scope) = norm_opt(scope_key) {
+            let sql = format!(
+                "SELECT rowid, {TURN_DIFF_SELECT_COLS} FROM turn_diffs
+                 WHERE flow_id = ?1 AND scope_key = ?2
+                 ORDER BY updated_at ASC, rowid ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![flow_id, scope], row_to_turn_diff_with_rowid)?;
+            for row in rows {
+                indexed.push(row?);
+            }
+        } else {
+            let sql = format!(
+                "SELECT rowid, {TURN_DIFF_SELECT_COLS} FROM turn_diffs
+                 WHERE flow_id = ?1
+                 ORDER BY updated_at ASC, rowid ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![flow_id], row_to_turn_diff_with_rowid)?;
+            for row in rows {
+                indexed.push(row?);
+            }
+        }
+        // 预解析 UTC 瞬间并构造严格全序键（合法 RFC3339 优先按 UTC 升序，非法串排后按字面与 rowid 稳定兜底）
+        let mut keyed: Vec<(bool, Option<DateTime<Utc>>, i64, TurnDiffRecord)> = indexed
+            .into_iter()
+            .map(|(rowid, rec)| {
+                let parsed = parse_rfc3339_utc(&rec.updated_at);
+                (parsed.is_none(), parsed, rowid, rec)
+            })
+            .collect();
+        keyed.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.3.updated_at.trim().cmp(b.3.updated_at.trim()))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        Ok(keyed.into_iter().map(|(_, _, _, rec)| rec).collect())
+    }
+
+    /// 清理指定 Flow 下的全部 `turn_diffs` 快照。
+    pub fn delete_turn_diffs_for_flow(&self, flow_id: &str) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute(
+            "DELETE FROM turn_diffs WHERE flow_id = ?1",
+            params![flow_id],
+        )?;
+        Ok(affected)
+    }
+
+    /// 清理指定 `(flow_id, scope_key)` 下的全部 `turn_diffs` 快照（如 `/clear` 开启新会话时）。
+    pub fn delete_turn_diffs_for_scope(
+        &self,
+        flow_id: &str,
+        scope_key: &str,
+    ) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute(
+            "DELETE FROM turn_diffs WHERE flow_id = ?1 AND scope_key = ?2",
+            params![flow_id, scope_key],
+        )?;
+        Ok(affected)
+    }
+
+    /// 按轮次 ID 集合精准清理失效 `turn_diffs`（如历史回退时保留更早轮次快照）。
+    pub fn delete_turn_diffs_by_turn_ids(
+        &self,
+        flow_id: &str,
+        scope_key: &str,
+        turn_ids: &[String],
+    ) -> Result<usize, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = delete_turn_diffs_by_ids_conn(&tx, flow_id, scope_key, turn_ids)?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// 按时间戳下界清理 `updated_at >= since_updated_at` 的 `turn_diffs`（支持混合 RFC3339 时区格式）。
+    pub fn delete_turn_diffs_since_timestamp(
+        &self,
+        flow_id: &str,
+        scope_key: &str,
+        since_updated_at: &str,
+    ) -> Result<usize, StoreError> {
+        let target = since_updated_at.trim();
+        if target.is_empty() {
+            return Ok(0);
+        }
+        let target_utc = parse_rfc3339_utc(target);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut to_delete = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT turn_id, updated_at FROM turn_diffs WHERE flow_id = ?1 AND scope_key = ?2",
+            )?;
+            let rows = stmt.query_map(params![flow_id, scope_key], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (turn_id, updated_at) = row?;
+                let should_delete = match (parse_rfc3339_utc(&updated_at), target_utc) {
+                    (Some(row_dt), Some(target_dt)) => row_dt >= target_dt,
+                    _ => updated_at.trim() >= target,
+                };
+                if should_delete {
+                    to_delete.push(turn_id);
+                }
+            }
+        }
+        let deleted = delete_turn_diffs_by_ids_conn(&tx, flow_id, scope_key, &to_delete)?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// 在单事务内原子回写 `transcript_items.metadata_json.native_checkpoint`，完整保留既有元数据键。
+    ///
+    /// 若 `transcript_id` 不存在返回 `StoreError::NotFound`；若既有 `metadata_json` 非合法 JSON 对象，
+    /// 返回 `StoreError::Serde` 且绝不篡改原数据。
+    pub fn set_transcript_native_checkpoint(
+        &self,
+        transcript_id: i64,
+        checkpoint: &StoredNativeCheckpoint,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_meta: Option<String> = tx
+            .query_row(
+                "SELECT metadata_json FROM transcript_items WHERE id = ?1",
+                params![transcript_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw_meta) = existing_meta else {
+            return Err(StoreError::NotFound(format!(
+                "transcript_item {transcript_id}"
+            )));
+        };
+        let mut parsed: serde_json::Value = serde_json::from_str(&raw_meta)?;
+        let Some(obj) = parsed.as_object_mut() else {
+            return Err(StoreError::Serde(serde::de::Error::custom(
+                "transcript_items.metadata_json 必须为 JSON 对象，拒绝覆盖写入 native_checkpoint",
+            )));
+        };
+        obj.insert(
+            "native_checkpoint".to_string(),
+            serde_json::to_value(checkpoint)?,
+        );
+        let next_meta = serde_json::to_string(&parsed)?;
+        tx.execute(
+            "UPDATE transcript_items SET metadata_json = ?1 WHERE id = ?2",
+            params![next_meta, transcript_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 读取指定对话记录上的运行时原生检查点锚点；不存在或未记录时返回 `Ok(None)`。
+    pub fn get_transcript_native_checkpoint(
+        &self,
+        transcript_id: i64,
+    ) -> Result<Option<StoredNativeCheckpoint>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let raw_meta: Option<String> = conn
+            .query_row(
+                "SELECT metadata_json FROM transcript_items WHERE id = ?1",
+                params![transcript_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw_meta.as_deref().and_then(extract_native_checkpoint))
+    }
+
+    /// 批量返回指定 Flow（及可选通道）下所有已记录原生检查点的 `{ transcript_id -> StoredNativeCheckpoint }` 映射。
+    pub fn list_transcript_checkpoint_map(
+        &self,
+        flow_id: &str,
+        channel: Option<&str>,
+    ) -> Result<BTreeMap<i64, StoredNativeCheckpoint>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = BTreeMap::new();
+        if let Some(ch) = norm_opt(channel) {
+            let mut stmt = conn.prepare(
+                "SELECT id, metadata_json FROM transcript_items
+                 WHERE flow_id = ?1 AND channel = ?2 AND metadata_json LIKE '%\"native_checkpoint\"%'
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(params![flow_id, ch], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, raw_meta) = row?;
+                if let Some(cp) = extract_native_checkpoint(&raw_meta) {
+                    out.insert(id, cp);
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, metadata_json FROM transcript_items
+                 WHERE flow_id = ?1 AND metadata_json LIKE '%\"native_checkpoint\"%'
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(params![flow_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, raw_meta) = row?;
+                if let Some(cp) = extract_native_checkpoint(&raw_meta) {
+                    out.insert(id, cp);
+                }
+            }
+        }
+        Ok(out)
     }
 
     #[cfg(test)]
@@ -1600,3 +2197,7 @@ mod tests {
         assert_eq!(pref.extra_options.get("fast_mode").map(String::as_str), Some("true"));
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_v3_store_tests.rs"]
+mod phase3a_tests;

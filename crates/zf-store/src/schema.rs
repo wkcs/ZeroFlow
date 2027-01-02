@@ -858,4 +858,18 @@ CREATE TABLE IF NOT EXISTS model_option_preferences (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (runtime_id, canonical_model_id)
 );
+
+-- 多运行时适配 v3 三期（Phase 3A）：运行时原生轮次/会话 Diff 只读快照表
+CREATE TABLE IF NOT EXISTS turn_diffs (
+    flow_id TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    runtime_id TEXT NOT NULL,
+    unified_diff TEXT,
+    files_json TEXT NOT NULL,
+    is_cumulative INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (flow_id, scope_key, turn_id)
+);
+CREATE INDEX IF NOT EXISTS idx_turn_diffs_flow_scope ON turn_diffs(flow_id, scope_key, updated_at);
 "#;

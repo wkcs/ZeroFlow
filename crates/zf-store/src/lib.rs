@@ -12,7 +12,9 @@ pub use bot_store::{
 };
 
 pub use runtime_v3_store::{
-    ModelOptionPreferenceRecord, SessionPermissionGrantRecord, SubagentRunRecord,
+    ModelOptionPreferenceRecord, RuntimeHandleV3Patch, SessionPermissionGrantRecord,
+    StagedRewindState, StoredContextUsage, StoredNativeCheckpoint, SubagentRunRecord,
+    TurnDiffRecord,
 };
 
 pub use store::{

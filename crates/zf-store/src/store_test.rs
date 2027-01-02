@@ -755,6 +755,11 @@ fn session_runtime_binding_roundtrip_stage_reset_and_legacy_migration() {
             last_input_tokens: Some(12_000),
             account_fingerprint: Some("acc-1".into()),
             agent_id: None,
+            context_usage: None,
+            auto_compaction_enabled: None,
+            queue_steering_mode: None,
+            queue_followup_mode: None,
+            staged_rewind: None,
         },
     );
     let rec = SessionRuntimeBindingRecord {

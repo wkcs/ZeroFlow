@@ -372,6 +372,18 @@ export function resolveMockChatRuntimeId(
   if (mLower.includes("opencode")) {
     return "opencode";
   }
+  if (mLower.includes("grok")) {
+    return "grok-build";
+  }
+  if (mLower.includes("deepseek") || mLower.includes("dsh")) {
+    return "dsh";
+  }
+  if (mLower.includes("magpie/") || mLower.startsWith("pi/")) {
+    return "pi";
+  }
+  if (mLower.startsWith("auto/gemini")) {
+    return "agy";
+  }
   if (flowRec?.inputs_json) {
     try {
       const parsed = JSON.parse(flowRec.inputs_json) as Record<string, unknown>;
@@ -418,7 +430,7 @@ export function emitMockCommandsUpdatedAfterSend(
   });
 }
 
-/** 为预览态 9 个运行时注入真实差异化的原生权限模式、二期模型折叠变体与三态认证能力声明。 */
+/** 为预览态 9 个运行时注入真实差异化的原生权限模式、二期模型折叠变体、三态认证与 Phase 3A 能力矩阵。 */
 export function enrichMockRuntimesV3(runtimes: RuntimeInfo[]): RuntimeInfo[] {
   return runtimes.map((rt) => {
     switch (rt.id) {
@@ -435,6 +447,10 @@ export function enrichMockRuntimesV3(runtimes: RuntimeInfo[]): RuntimeInfo[] {
           models: enrichClaudeModelsPhase2(rt.models),
           capabilities: {
             ...rt.capabilities,
+            supports_fork: true,
+            supports_compact: true,
+            supports_compact_instructions: true,
+            supports_context_usage: true,
             steering: "inject-live",
             supports_orthogonal_plan: false,
             supports_native_subagents: true,
@@ -442,6 +458,13 @@ export function enrichMockRuntimesV3(runtimes: RuntimeInfo[]): RuntimeInfo[] {
             supports_live_option_update: true,
             supports_live_permission_callback: true,
             supports_user_input_callback: true,
+            rewind: "history-and-files",
+            supports_staged_rewind: false,
+            side_question: "native",
+            supports_turn_diff: false,
+            supports_auto_compaction_toggle: false,
+            supports_native_followup_queue: false,
+            supports_queue_mode: false,
           },
         };
       case "codex":
@@ -457,6 +480,10 @@ export function enrichMockRuntimesV3(runtimes: RuntimeInfo[]): RuntimeInfo[] {
           })),
           capabilities: {
             ...rt.capabilities,
+            supports_fork: true,
+            supports_compact: true,
+            supports_compact_instructions: false,
+            supports_context_usage: true,
             steering: "inject-live",
             supports_orthogonal_plan: true,
             supports_native_subagents: true,
@@ -464,6 +491,13 @@ export function enrichMockRuntimesV3(runtimes: RuntimeInfo[]): RuntimeInfo[] {
             supports_live_option_update: true,
             supports_live_permission_callback: true,
             supports_user_input_callback: true,
+            rewind: "history-only",
+            supports_staged_rewind: false,
+            side_question: "ephemeral-fork",
+            supports_turn_diff: true,
+            supports_auto_compaction_toggle: false,
+            supports_native_followup_queue: false,
+            supports_queue_mode: false,
           },
         };
       case "opencode":
@@ -491,12 +525,23 @@ export function enrichMockRuntimesV3(runtimes: RuntimeInfo[]): RuntimeInfo[] {
           ],
           capabilities: {
             ...rt.capabilities,
+            supports_fork: true,
+            supports_compact: false,
+            supports_compact_instructions: false,
+            supports_context_usage: true,
             steering: "queue-only",
             supports_orthogonal_plan: false,
             supports_native_subagents: true,
             supports_stop_subagent: false,
             supports_live_option_update: true,
             supports_live_permission_callback: true,
+            rewind: "none",
+            supports_staged_rewind: false,
+            side_question: "ephemeral-fork",
+            supports_turn_diff: false,
+            supports_auto_compaction_toggle: false,
+            supports_native_followup_queue: false,
+            supports_queue_mode: false,
           },
         };
       case "agy":
@@ -506,17 +551,26 @@ export function enrichMockRuntimesV3(runtimes: RuntimeInfo[]): RuntimeInfo[] {
           default_permission_mode: "default",
           capabilities: {
             ...rt.capabilities,
-            steering: "queue-only",
+            supports_fork: true,
+            supports_compact: true,
+            supports_compact_instructions: true,
+            supports_context_usage: true,
+            steering: "inject-live",
             supports_orthogonal_plan: false,
             supports_native_subagents: true,
             supports_stop_subagent: true,
             supports_live_option_update: true,
             supports_live_permission_callback: true,
             supports_user_input_callback: true,
+            rewind: "history-only",
+            supports_staged_rewind: false,
+            side_question: "ephemeral-fork",
+            supports_turn_diff: false,
+            supports_auto_compaction_toggle: false,
+            supports_native_followup_queue: false,
+            supports_queue_mode: false,
           },
         };
-      case "qoder":
-      case "dsh":
       case "grok-build":
         return {
           ...rt,
@@ -524,12 +578,75 @@ export function enrichMockRuntimesV3(runtimes: RuntimeInfo[]): RuntimeInfo[] {
           default_permission_mode: "ask",
           capabilities: {
             ...rt.capabilities,
-            steering: "queue-only",
+            supports_fork: true,
+            supports_compact: true,
+            supports_compact_instructions: false,
+            supports_context_usage: true,
+            steering: "none",
             supports_orthogonal_plan: false,
             supports_native_subagents: true,
             supports_stop_subagent: false,
             supports_live_option_update: true,
             supports_live_permission_callback: true,
+            rewind: "none",
+            supports_staged_rewind: false,
+            side_question: "ephemeral-fork",
+            supports_turn_diff: true,
+            supports_auto_compaction_toggle: false,
+            supports_native_followup_queue: false,
+            supports_queue_mode: false,
+          },
+        };
+      case "qoder":
+        return {
+          ...rt,
+          permission_modes: ACP_PERMISSION_MODES,
+          default_permission_mode: "ask",
+          capabilities: {
+            ...rt.capabilities,
+            supports_fork: true,
+            supports_compact: true,
+            supports_compact_instructions: false,
+            supports_context_usage: true,
+            steering: "none",
+            supports_orthogonal_plan: false,
+            supports_native_subagents: true,
+            supports_stop_subagent: false,
+            supports_live_option_update: true,
+            supports_live_permission_callback: true,
+            rewind: "none",
+            supports_staged_rewind: false,
+            side_question: "ephemeral-fork",
+            supports_turn_diff: false,
+            supports_auto_compaction_toggle: false,
+            supports_native_followup_queue: false,
+            supports_queue_mode: false,
+          },
+        };
+      case "dsh":
+        return {
+          ...rt,
+          permission_modes: ACP_PERMISSION_MODES,
+          default_permission_mode: "ask",
+          capabilities: {
+            ...rt.capabilities,
+            supports_fork: false,
+            supports_compact: false,
+            supports_compact_instructions: false,
+            supports_context_usage: false,
+            steering: "none",
+            supports_orthogonal_plan: false,
+            supports_native_subagents: false,
+            supports_stop_subagent: false,
+            supports_live_option_update: false,
+            supports_live_permission_callback: true,
+            rewind: "none",
+            supports_staged_rewind: false,
+            side_question: "none",
+            supports_turn_diff: false,
+            supports_auto_compaction_toggle: false,
+            supports_native_followup_queue: false,
+            supports_queue_mode: false,
           },
         };
       case "codebuddy":
@@ -539,11 +656,22 @@ export function enrichMockRuntimesV3(runtimes: RuntimeInfo[]): RuntimeInfo[] {
           default_permission_mode: "default",
           capabilities: {
             ...rt.capabilities,
+            supports_fork: false,
+            supports_compact: false,
+            supports_compact_instructions: false,
+            supports_context_usage: false,
             steering: "queue-only",
             supports_orthogonal_plan: false,
             supports_native_subagents: true,
             supports_stop_subagent: false,
             supports_live_permission_callback: true,
+            rewind: "none",
+            supports_staged_rewind: false,
+            side_question: "none",
+            supports_turn_diff: false,
+            supports_auto_compaction_toggle: false,
+            supports_native_followup_queue: false,
+            supports_queue_mode: false,
           },
         };
       case "pi":
@@ -554,11 +682,22 @@ export function enrichMockRuntimesV3(runtimes: RuntimeInfo[]): RuntimeInfo[] {
           default_permission_mode: null,
           capabilities: {
             ...rt.capabilities,
-            steering: "between-steps",
+            supports_fork: true,
+            supports_compact: true,
+            supports_compact_instructions: true,
+            supports_context_usage: true,
+            steering: "inject-live",
             supports_orthogonal_plan: false,
             supports_native_subagents: true,
             supports_stop_subagent: false,
             supports_live_permission_callback: false,
+            rewind: "history-only",
+            supports_staged_rewind: false,
+            side_question: "ephemeral-fork",
+            supports_turn_diff: false,
+            supports_auto_compaction_toggle: true,
+            supports_native_followup_queue: true,
+            supports_queue_mode: true,
           },
         };
       default:
@@ -663,7 +802,15 @@ export function createV3DemoOrchestratorTranscripts(): TranscriptItemRecord[] {
       runtime_id: "claude-code",
       model_id: "sonnet",
       content: "并行审查高危命令守卫、验证构建清理步骤并核对 WIT v3 契约字段。",
-      metadata_json: JSON.stringify({}),
+      metadata_json: JSON.stringify({
+        native_checkpoint: {
+          runtime_id: "claude-code",
+          checkpoint_id: "claude-cp-9001",
+          turn_id: "claude-turn-9001",
+          user_message_id: "msg-u-9001",
+          includes_files: true,
+        },
+      }),
       created_at: "2026-12-05T15:39:40Z",
     },
     {

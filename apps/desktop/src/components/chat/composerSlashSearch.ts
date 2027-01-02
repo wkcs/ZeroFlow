@@ -4,7 +4,12 @@
  * 与 Rust 端 `crates/zf-contracts/src/slash_policy.rs` 及 `crates/zf-runtime-kit/src/command_scan.rs` 保持 1:1 对齐。
  */
 
-import type { IndexedCommand, SharedSkill, SlashCommandDescriptor } from "../../types";
+import type {
+  IndexedCommand,
+  RuntimeCapability,
+  SharedSkill,
+  SlashCommandDescriptor,
+} from "../../types";
 
 /** 会话斜杠命令作用域。 */
 export type SlashFlowScope = "plain" | "workflow";
@@ -191,6 +196,30 @@ const BUILTIN_ITEMS: SlashMenuItem[] = [
   },
 ];
 
+const BUILTIN_BTW_ITEM: SlashMenuItem = {
+  id: "builtin:btw",
+  category: "builtin",
+  command: "/btw",
+  name: "btw",
+  label: "/btw",
+  description: "发起独立支线问答，不写入主会话",
+  argumentHint: "<问题>",
+  sourceLabel: "ZeroFlow",
+  mustBeAtStart: true,
+  insertOnly: true,
+};
+
+const BUILTIN_NATIVE_DIFF_ITEM: SlashMenuItem = {
+  id: "builtin:diff",
+  category: "builtin",
+  command: "/diff",
+  name: "diff",
+  label: "/diff",
+  description: "查看运行时原生轮次变更 Diff",
+  sourceLabel: "ZeroFlow",
+  mustBeAtStart: true,
+};
+
 const PLAIN_BUILTIN_NAMES = new Set(["model", "clear"]);
 const WORKFLOW_BUILTIN_NAMES = new Set(BUILTIN_ITEMS.map((item) => item.name.toLowerCase()));
 const WORKFLOW_ONLY_ALWAYS_BLOCKED = new Set(["dispatch", "recover", "rework"]);
@@ -336,7 +365,14 @@ export function buildSlashMenuItems(params: {
   providerCommands: SlashCommandDescriptor[];
   pluginCommands?: IndexedCommand[];
   sharedSkills: SharedSkill[];
-  supportsCompact: boolean;
+  /** 旧版兼容标志；提供 `capabilities` 时以 `capabilities.supports_compact` 为准 */
+  supportsCompact?: boolean;
+  /** Phase 3A 运行时能力声明，严格门控 `/compact`、`/btw`、`/diff` */
+  capabilities?: Partial<RuntimeCapability> | null;
+  /** 当前会话是否具备活跃/绑定的原生厂商会话（`/btw` 必要前提） */
+  hasNativeSession?: boolean;
+  /** 当前会话是否已有运行时原生轮次 Diff 记录 */
+  hasTurnDiffs?: boolean;
   isAtPromptStart: boolean;
 }): SlashMenuItem[] {
   const {
@@ -346,17 +382,55 @@ export function buildSlashMenuItems(params: {
     pluginCommands = [],
     sharedSkills,
     supportsCompact,
+    capabilities,
+    hasNativeSession = false,
+    hasTurnDiffs,
     isAtPromptStart,
   } = params;
+
+  const hasExplicitCaps = capabilities !== undefined && capabilities !== null;
+  const hasExplicitDiffGate = hasExplicitCaps || hasTurnDiffs !== undefined;
+  const allowCompact = hasExplicitCaps
+    ? Boolean(capabilities.supports_compact)
+    : Boolean(supportsCompact);
+  const allowCompactInstructions = hasExplicitCaps
+    ? Boolean(capabilities.supports_compact_instructions)
+    : false;
+  const allowBtw =
+    hasExplicitCaps &&
+    capabilities.side_question !== undefined &&
+    capabilities.side_question !== "none" &&
+    Boolean(hasNativeSession);
+  const allowTurnDiff = hasExplicitDiffGate
+    ? Boolean(capabilities?.supports_turn_diff) || Boolean(hasTurnDiffs)
+    : false;
+
+  // 严格能力门控拦截：不支持的能力绝不通过任何分组泄漏无效入口
+  const isBlockedByCapability = (nameLower: string): boolean => {
+    if (nameLower === "compact" && !allowCompact) return true;
+    if (nameLower === "btw" && !allowBtw) return true;
+    if (nameLower === "diff" && hasExplicitDiffGate && !allowTurnDiff) return true;
+    return false;
+  };
 
   // 严格 4 级同名去重优先级：builtin > provider > mcp_prompt / skill > plugin
   const claimedNames = new Set<string>();
 
-  // 1. builtin（按 flowScope 隔离，plain 作用域仅保留 /model 与 /clear）
-  const builtinItems =
+  // 1. builtin（按 flowScope 与 Phase 3A 能力门控装配；Workflow 与 PlainChat 对 /btw、/diff 一致）
+  const baseBuiltins =
     flowScope === "plain"
       ? BUILTIN_ITEMS.filter((item) => PLAIN_BUILTIN_NAMES.has(item.name.toLowerCase()))
-      : BUILTIN_ITEMS;
+      : hasExplicitDiffGate
+        ? BUILTIN_ITEMS.filter((item) => item.name.toLowerCase() !== "diff")
+        : BUILTIN_ITEMS;
+
+  const builtinItems: SlashMenuItem[] = [...baseBuiltins];
+  if (allowBtw) {
+    builtinItems.push(BUILTIN_BTW_ITEM);
+  }
+  if (hasExplicitDiffGate && allowTurnDiff) {
+    builtinItems.push(BUILTIN_NATIVE_DIFF_ITEM);
+  }
   for (const item of builtinItems) {
     claimedNames.add(item.name.toLowerCase());
   }
@@ -367,11 +441,14 @@ export function buildSlashMenuItems(params: {
     if (classifySlashDescriptorKind(desc) !== "provider") continue;
     const cleanName = desc.name.trim().replace(/^\/+/, "");
     const lower = cleanName.toLowerCase();
-    if (!cleanName || claimedNames.has(lower)) continue;
+    if (!cleanName || claimedNames.has(lower) || isBlockedByCapability(lower)) continue;
     if (flowScope === "plain" && WORKFLOW_ONLY_ALWAYS_BLOCKED.has(lower)) continue;
-    if (lower === "compact" && !supportsCompact) continue;
     claimedNames.add(lower);
 
+    const argumentHint =
+      lower === "compact" && hasExplicitCaps && !allowCompactInstructions
+        ? undefined
+        : desc.argument_hint?.trim() || undefined;
     providerItems.push({
       id: `provider:${lower}`,
       category: "provider",
@@ -379,11 +456,31 @@ export function buildSlashMenuItems(params: {
       name: cleanName,
       label: `/${cleanName}`,
       description: desc.description?.trim() || "运行运行时原生命令",
-      argumentHint: desc.argument_hint?.trim() || undefined,
+      argumentHint,
       sourceLabel: formatSourceLabel(desc.source, runtimeDisplayName),
       aliases: normalizeAliases(desc.aliases, cleanName),
       mustBeAtStart: true,
-      insertOnly: commandRequiresInsert(desc),
+      insertOnly:
+        lower === "compact" && hasExplicitCaps && !allowCompactInstructions
+          ? false
+          : commandRequiresInsert(desc),
+    });
+  }
+
+  // 当运行时声明 supports_compact 且静态扫描列表未显式包含 compact 时，自动注入受控原生 /compact 项
+  if (allowCompact && hasExplicitCaps && !claimedNames.has("compact")) {
+    claimedNames.add("compact");
+    providerItems.push({
+      id: "provider:compact",
+      category: "provider",
+      command: "/compact",
+      name: "compact",
+      label: "/compact",
+      description: "压缩当前原生会话上下文",
+      argumentHint: allowCompactInstructions ? "[压缩重点]" : undefined,
+      sourceLabel: runtimeDisplayName,
+      mustBeAtStart: true,
+      insertOnly: false,
     });
   }
 
@@ -393,7 +490,7 @@ export function buildSlashMenuItems(params: {
     if (classifySlashDescriptorKind(desc) !== "mcp_prompt") continue;
     const cleanName = desc.name.trim().replace(/^\/+/, "");
     const lower = cleanName.toLowerCase();
-    if (!cleanName || claimedNames.has(lower)) continue;
+    if (!cleanName || claimedNames.has(lower) || isBlockedByCapability(lower)) continue;
     if (
       flowScope === "plain" &&
       (WORKFLOW_ONLY_ALWAYS_BLOCKED.has(lower) || WORKFLOW_ONLY_NATIVE_ALLOWED.has(lower))
@@ -433,6 +530,7 @@ export function buildSlashMenuItems(params: {
       !cleanName ||
       seenSkillKeys.has(key) ||
       claimedNames.has(key) ||
+      isBlockedByCapability(key) ||
       isBlockedInPlainNonProvider(key)
     ) {
       continue;
@@ -461,6 +559,7 @@ export function buildSlashMenuItems(params: {
       !rawName ||
       seenSkillKeys.has(key) ||
       claimedNames.has(key) ||
+      isBlockedByCapability(key) ||
       isBlockedInPlainNonProvider(key)
     ) {
       continue;
@@ -485,7 +584,12 @@ export function buildSlashMenuItems(params: {
   for (const cmd of pluginCommands) {
     const bare = cmd.command.trim().replace(/^\/+/, "");
     const lowerBare = bare.toLowerCase();
-    if (!lowerBare || claimedNames.has(lowerBare) || isBlockedInPlainNonProvider(lowerBare)) {
+    if (
+      !lowerBare ||
+      claimedNames.has(lowerBare) ||
+      isBlockedByCapability(lowerBare) ||
+      isBlockedInPlainNonProvider(lowerBare)
+    ) {
       continue;
     }
     claimedNames.add(lowerBare);

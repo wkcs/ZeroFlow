@@ -13,9 +13,9 @@ use zf_contracts::model_catalog::SYNTHETIC_OPTION_PREFIX;
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
     AuthState, AuthStatus, EnvPair, HookCapabilities, ModelDescriptor, OptionDescriptor,
-    OptionKind, OptionRole, PermissionEnforcement, PermissionModeDescriptor, RuntimeCapability,
-    RuntimeInfo, SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode,
-    TransportMode,
+    OptionKind, OptionRole, PermissionEnforcement, PermissionModeDescriptor, RewindSupport,
+    RuntimeCapability, RuntimeInfo, SessionOpenSpec, SideQuestionMode, SkillDeliveryMode,
+    SlashCommandDescriptor, SteeringMode, TransportMode,
 };
 use zf_runtime_kit::acp::{extract_context_window, probe_acp_commands};
 use zf_runtime_kit::acp_modes::{
@@ -95,7 +95,7 @@ pub fn opencode_capabilities(
             TransportMode::OneShotCli
         },
         supports_resume: true,
-        supports_fork: false,
+        supports_fork: supports_acp,
         supports_followup: supports_acp,
         steering: if supports_acp && supports_steering {
             SteeringMode::InjectLive
@@ -107,7 +107,7 @@ pub fn opencode_capabilities(
         supports_reasoning_effort,
         supports_compact: false,
         supports_compact_instructions: false,
-        supports_context_usage: false,
+        supports_context_usage: supports_acp,
         supports_orthogonal_plan: false,
         supports_native_subagents: supports_acp,
         supports_stop_subagent: false,
@@ -122,6 +122,17 @@ pub fn opencode_capabilities(
             session_start: true,
             pre_compact: false,
         },
+        rewind: RewindSupport::None,
+        supports_staged_rewind: false,
+        side_question: if supports_acp {
+            SideQuestionMode::EphemeralFork
+        } else {
+            SideQuestionMode::None
+        },
+        supports_turn_diff: false,
+        supports_auto_compaction_toggle: false,
+        supports_native_followup_queue: false,
+        supports_queue_mode: false,
     }
 }
 
@@ -1746,6 +1757,12 @@ mod tests {
         );
         assert_eq!(v2_14_acp.transport, TransportMode::Acp);
         assert!(v2_14_acp.supports_followup);
+        assert!(v2_14_acp.supports_context_usage);
+        assert!(v2_14_acp.supports_fork);
+        assert_eq!(v2_14_acp.side_question, SideQuestionMode::EphemeralFork);
+        assert_eq!(v2_14_acp.rewind, RewindSupport::None);
+        assert!(!v2_14_acp.supports_turn_diff);
+        assert!(!v2_14_acp.supports_compact);
         assert!(v2_14_acp.supports_live_permission_callback);
         assert!(v2_14_acp.supports_native_subagents);
         assert_eq!(v2_14_acp.steering, SteeringMode::InjectLive);
@@ -1763,6 +1780,9 @@ mod tests {
         );
         assert_eq!(v1_cli.transport, TransportMode::OneShotCli);
         assert!(!v1_cli.supports_followup);
+        assert!(!v1_cli.supports_context_usage);
+        assert!(!v1_cli.supports_fork);
+        assert_eq!(v1_cli.side_question, SideQuestionMode::None);
         assert!(!v1_cli.supports_live_permission_callback);
         assert_eq!(v1_cli.skill_delivery, SkillDeliveryMode::PromptIndexOnly);
     }

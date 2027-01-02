@@ -16,10 +16,11 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use zf_contracts::model_catalog::strip_synthetic_extra_options;
 use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, InteractionMode, OptionPatch, OptionUpdateOutcome, OptionValue,
-    PermissionReply, PermissionReplyDecision, SessionHealth, SessionOpenSpec,
-    SlashCommandDescriptor, TextChunkEvent, TokenUsage, ToolPolicySpec, TurnRequest,
-    TurnTerminalEvent, UserInputRequestEvent,
+    AgentEvent, AttachmentItem, ForkRequest, ForkResult, InteractionMode, OptionPatch,
+    OptionUpdateOutcome, OptionValue, PermissionReply, PermissionReplyDecision, QueueDeliveryMode,
+    RewindRequest, RewindResult, SessionHealth, SessionOpenSpec, SideQuestionRequest,
+    SideQuestionResult, SlashCommandDescriptor, TextChunkEvent, TokenUsage, ToolPolicySpec,
+    TurnDiffEvent, TurnRequest, TurnTerminalEvent, UserInputRequestEvent,
 };
 use zf_runtime_kit::acp_v3::{pump_event_receiver_to_typed_sender, EventHub};
 use zf_runtime_kit::command_scan::classify_slash_command_kind;
@@ -1778,6 +1779,46 @@ impl AgentSessionResource for CodeBuddyWarmSession {
         Ok(WitResult::Err(
             "CodeBuddy 当前不支持单独终止子代理".into(),
         ))
+    }
+
+    async fn fork(&self, _req: ForkRequest) -> zpf_sdk::Result<WitResult<ForkResult, String>> {
+        Ok(WitResult::Err("CodeBuddy 当前不支持原生会话分叉".into()))
+    }
+
+    async fn rewind(&self, _req: RewindRequest) -> zpf_sdk::Result<WitResult<RewindResult, String>> {
+        Ok(WitResult::Err("CodeBuddy 当前不支持原生会话回退".into()))
+    }
+
+    async fn enqueue_followup(
+        &self,
+        _message: String,
+        _attachments: Vec<AttachmentItem>,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err("CodeBuddy 当前不支持原生跟进队列".into()))
+    }
+
+    async fn configure_queue(
+        &self,
+        _steering_mode: Option<QueueDeliveryMode>,
+        _followup_mode: Option<QueueDeliveryMode>,
+        _clear: bool,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err("CodeBuddy 当前不支持原生队列策略配置".into()))
+    }
+
+    async fn set_auto_compaction(&self, _enabled: bool) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err("CodeBuddy 当前不支持自动压缩开关".into()))
+    }
+
+    async fn ask_side_question(
+        &self,
+        _req: SideQuestionRequest,
+    ) -> zpf_sdk::Result<WitResult<SideQuestionResult, String>> {
+        Ok(WitResult::Err("CodeBuddy 当前不支持原生支线问答".into()))
+    }
+
+    async fn get_session_diff(&self) -> zpf_sdk::Result<WitResult<Option<TurnDiffEvent>, String>> {
+        Ok(WitResult::Err("CodeBuddy 当前不支持原生会话 Diff 查询".into()))
     }
 
     async fn health_check(&self) -> zpf_sdk::Result<SessionHealth> {

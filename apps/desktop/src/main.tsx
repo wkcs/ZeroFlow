@@ -13,6 +13,7 @@ import "./styles/review-ask.css";
 import "./styles/worktree-ops.css";
 import "./styles/studio-inspector.css";
 import "./styles/runtime-v3.css";
+import "./styles/runtime-v3-controls.css";
 import { I18nProvider } from "./i18n";
 import { syncDocumentOSDataset } from "./platform";
 import { ThemeProvider } from "./theme/ThemeProvider";

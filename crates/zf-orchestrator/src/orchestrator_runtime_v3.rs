@@ -24,7 +24,10 @@ use zf_contracts::zeroflow_runtime::types::{
     PermissionReplyDecision, PermissionRequestEvent, SlashCommandDescriptor, UserInputRequestEvent,
 };
 use zf_engine::WaitOutcome;
-use zf_store::{SubagentRunRecord, TranscriptItemRecord};
+use zf_store::{
+    RuntimeHandleV3Patch, StoredContextUsage, StoredNativeCheckpoint, SubagentRunRecord,
+    TranscriptItemRecord, TurnDiffRecord,
+};
 use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
 
@@ -32,14 +35,15 @@ use crate::orchestrator::{
     is_compact_slash_command, parse_interaction_mode, AgentDeltaCallback, OrchestratorError,
     OrchestratorService,
 };
-use crate::session_binding::{
-    infer_legacy_handle_for_scope, parse_native_command_names_from_cached_scan,
-};
+use crate::session_binding::parse_native_command_names_from_cached_scan;
 use crate::permission_gateway::{
     infer_permission_rank, GatewayPermissionRequest, GatewaySessionKind, PendingPermissionSummary,
     PermissionGatewayEventCallback, PermissionGatewayOutcome, ResolvedBatch, WorkflowPhysicalLock,
 };
-use crate::runtime_v3_bridge::interrupt_active_sessions_concurrently;
+use crate::runtime_v3_bridge::{
+    interrupt_active_sessions_concurrently, normalize_turn_diff_turn_id,
+    serialize_file_diff_entries_value,
+};
 use crate::session_pool::SessionPoolKey;
 
 /// 区分 JSON 字段「省略（`None`）」与「显式传入 `null`（`Some(None)`）」的双层可选反序列化器。
@@ -90,12 +94,16 @@ pub struct RuntimeMetadataCallbacks {
         Option<Arc<dyn Fn(String, String, Vec<OptionDescriptor>) + Send + Sync>>,
 }
 
-/// 运行时元数据热更新状态（回调 + 会话运行期观测到的原生斜杠命令缓存）。
+/// 运行时元数据热更新状态（回调 + 会话运行期观测到的原生斜杠命令缓存 + 单轮待刷盘 v3 快照）。
 #[derive(Clone, Default)]
 pub(crate) struct RuntimeMetadataState {
     pub callbacks: RuntimeMetadataCallbacks,
     /// 按 `(workspace_id, runtime_id)` 记录热会话 `CommandsUpdated` 推送的原生 provider 命令名（含别名）。
     pub live_native_commands: HashMap<(String, String), Vec<String>>,
+    /// 按 `(flow_id, scope_key, runtime_id)` 暂存本轮观测到的最新 `ContextUsage`，确保首轮 `commit_scope_turn` 建句柄后必定落盘。
+    pub pending_context_usage: HashMap<(String, String, String), StoredContextUsage>,
+    /// 按 `(flow_id, scope_key, runtime_id)` 暂存本轮捕获的最新原生检查点，供 `commit_scope_turn` 同步回写至助手记录。
+    pub pending_checkpoint: HashMap<(String, String, String), StoredNativeCheckpoint>,
 }
 
 fn is_mcp_prompt_name(norm_name: &str) -> bool {
@@ -413,41 +421,12 @@ impl OrchestratorService {
             )));
         }
         if is_compact_slash_command(trimmed_msg) {
-            let store = self.engine.store();
-            let binding = store
-                .get_session_runtime_binding(flow_id, "_orchestrator")
-                .ok()
-                .flatten();
-            let has_binding_handle = binding
-                .as_ref()
-                .and_then(|b| b.handles.get(runtime_id))
-                .is_some_and(|h| !h.vendor_session_id.trim().is_empty());
-            let has_legacy_handle = binding.is_none()
-                && infer_legacy_handle_for_scope(
-                    store,
-                    flow_id,
-                    "_orchestrator",
-                    "orchestrator",
-                    legacy_orchestrator_session_id,
-                )
-                .is_some_and(|hint| {
-                    hint.inferred_runtime_id.as_deref() == Some(runtime_id)
-                        && !hint.vendor_session_id.trim().is_empty()
-                });
-            let has_live_handle = self
-                .warm_pool
-                .live_sessions_for_flow(flow_id)
-                .into_iter()
-                .any(|(k, _)| {
-                    k.channel_scope == "_orchestrator" && k.runtime_id == runtime_id
-                });
-            if !has_binding_handle && !has_legacy_handle && !has_live_handle {
-                return Err(OrchestratorError::Runtime(
-                    "当前会话尚未建立原生上下文，无法执行 `/compact`（请先发送普通对话后再压缩）"
-                        .into(),
-                ));
-            }
+            return Err(OrchestratorError::Runtime(
+                "`/compact` 已改为走原生上下文压缩接口，请调用 `compact_orchestrator_session` 执行压缩"
+                    .into(),
+            ));
         }
+        let _ = (flow_id, legacy_orchestrator_session_id);
         Ok(())
     }
 
@@ -485,6 +464,45 @@ impl OrchestratorService {
             .clone();
         if let Some(f) = cb {
             f(flow_id.to_string(), runtime_id.to_string(), options);
+        }
+    }
+
+    /// 在 `commit_scope_turn` 写入/刷新 `session_runtime_binding` 后，将本轮缓冲的
+    /// `ContextUsage` 与 `native_checkpoint` 刷入 SQLite，避免首轮尚未建句柄时丢数据。
+    pub(crate) fn flush_pending_turn_v3_state(
+        &self,
+        flow_id: &str,
+        scope_key: &str,
+        runtime_id: &str,
+        assistant_transcript_id: i64,
+    ) {
+        let key = (
+            flow_id.to_string(),
+            scope_key.to_string(),
+            runtime_id.to_string(),
+        );
+        let (pending_usage, pending_cp) = {
+            let mut guard = self
+                .runtime_metadata_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                guard.pending_context_usage.remove(&key),
+                guard.pending_checkpoint.remove(&key),
+            )
+        };
+        let store = self.engine.store();
+        if let Some(usage) = pending_usage {
+            let patch = RuntimeHandleV3Patch {
+                context_usage: Some(Some(usage)),
+                ..Default::default()
+            };
+            let _ = store.update_runtime_handle_v3_state(flow_id, scope_key, runtime_id, &patch);
+        }
+        if let Some(cp) = pending_cp {
+            if assistant_transcript_id > 0 {
+                let _ = store.set_transcript_native_checkpoint(assistant_transcript_id, &cp);
+            }
         }
     }
 
@@ -903,6 +921,8 @@ pub(crate) struct LiveInteractionBridge {
     node_key: String,
     session_kind: GatewaySessionKind,
     runtime_id: Option<String>,
+    turn_id: String,
+    human_transcript_id: Option<i64>,
     permission_rank: u8,
     is_plan_mode: bool,
     has_local_permission_override: bool,
@@ -946,6 +966,8 @@ impl LiveInteractionBridge {
             node_key: node_key.into(),
             session_kind,
             runtime_id: None,
+            turn_id: String::new(),
+            human_transcript_id: None,
             permission_rank,
             is_plan_mode,
             has_local_permission_override,
@@ -960,13 +982,34 @@ impl LiveInteractionBridge {
         }
     }
 
-    /// 绑定当前热会话对应的 `runtime_id`，用于转发 `CommandsUpdated` / `OptionsUpdated` 元数据热更新回调。
+    /// 绑定当前热会话对应的 `runtime_id`，用于转发 `CommandsUpdated` / `OptionsUpdated` 元数据热更新回调与事件落盘。
     pub fn with_runtime_id(mut self, runtime_id: impl Into<String>) -> Self {
         let rt = runtime_id.into();
         let trimmed = rt.trim();
         if !trimmed.is_empty() {
-            self.runtime_id = Some(trimmed.to_string());
+            let rt_owned = trimmed.to_string();
+            // 清理上一轮残留的未刷盘暂存，防止失败/中断回合的旧快照串入下一轮
+            let key = (self.flow_id.clone(), self.node_key.clone(), rt_owned.clone());
+            let mut guard = self
+                .orchestrator
+                .runtime_metadata_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.pending_context_usage.remove(&key);
+            guard.pending_checkpoint.remove(&key);
+            self.runtime_id = Some(rt_owned);
         }
+        self
+    }
+
+    /// 绑定当前回合 ID 与触发本轮的 `human` transcript 记录 ID，供 `CheckpointRecorded` / `TurnDiff` 即时落盘。
+    pub fn with_turn_context(
+        mut self,
+        turn_id: impl Into<String>,
+        human_transcript_id: Option<i64>,
+    ) -> Self {
+        self.turn_id = turn_id.into();
+        self.human_transcript_id = human_transcript_id;
         self
     }
 
@@ -992,6 +1035,94 @@ impl LiveInteractionBridge {
                 if let Some(ref rt_id) = self.runtime_id {
                     self.orchestrator
                         .notify_options_updated(&self.flow_id, rt_id, opts.clone());
+                }
+            }
+            AgentEvent::ContextUsage(snap) => {
+                if let Some(ref rt_id) = self.runtime_id {
+                    let stored = StoredContextUsage {
+                        used_tokens: snap.used_tokens,
+                        context_window: snap.context_window,
+                        auto_compact_window: snap.auto_compact_window,
+                        cache_read_tokens: snap.cache_read_tokens,
+                        cache_write_tokens: snap.cache_write_tokens,
+                        breakdown_json: snap.breakdown_json.clone(),
+                        updated_at: Utc::now().to_rfc3339(),
+                    };
+                    let patch = RuntimeHandleV3Patch {
+                        context_usage: Some(Some(stored.clone())),
+                        ..Default::default()
+                    };
+                    let _ = self
+                        .orchestrator
+                        .engine
+                        .store()
+                        .update_runtime_handle_v3_state(
+                            &self.flow_id,
+                            &self.node_key,
+                            rt_id,
+                            &patch,
+                        );
+                    self.orchestrator
+                        .runtime_metadata_cb
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending_context_usage
+                        .insert(
+                            (self.flow_id.clone(), self.node_key.clone(), rt_id.clone()),
+                            stored,
+                        );
+                }
+            }
+            AgentEvent::CheckpointRecorded(cp) => {
+                if let Some(ref rt_id) = self.runtime_id {
+                    let effective_turn_id = if cp.turn_id.trim().is_empty() {
+                        self.turn_id.clone()
+                    } else {
+                        cp.turn_id.clone()
+                    };
+                    let stored = StoredNativeCheckpoint {
+                        runtime_id: rt_id.clone(),
+                        checkpoint_id: cp.checkpoint_id.clone(),
+                        turn_id: effective_turn_id,
+                        user_message_id: cp.user_message_id.clone(),
+                        fingerprint: cp.fingerprint.clone(),
+                        occurrence: cp.occurrence,
+                        includes_files: cp.includes_files,
+                    };
+                    if let Some(human_tid) = self.human_transcript_id {
+                        let _ = self
+                            .orchestrator
+                            .engine
+                            .store()
+                            .set_transcript_native_checkpoint(human_tid, &stored);
+                    }
+                    self.orchestrator
+                        .runtime_metadata_cb
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending_checkpoint
+                        .insert(
+                            (self.flow_id.clone(), self.node_key.clone(), rt_id.clone()),
+                            stored,
+                        );
+                }
+            }
+            AgentEvent::TurnDiff(diff) => {
+                if let Some(ref rt_id) = self.runtime_id {
+                    let effective_turn_id =
+                        normalize_turn_diff_turn_id(&diff.turn_id, &self.turn_id);
+                    let files_json = serialize_file_diff_entries_value(&diff.files).to_string();
+                    let rec = TurnDiffRecord {
+                        flow_id: self.flow_id.clone(),
+                        scope_key: self.node_key.clone(),
+                        turn_id: effective_turn_id,
+                        runtime_id: rt_id.clone(),
+                        unified_diff: diff.unified_diff.clone(),
+                        files_json,
+                        is_cumulative: diff.is_cumulative,
+                        updated_at: Utc::now().to_rfc3339(),
+                    };
+                    let _ = self.orchestrator.engine.store().upsert_turn_diff(&rec);
                 }
             }
             AgentEvent::SessionEnded(_) => {

@@ -6,16 +6,17 @@ import {
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
+  type RefObject,
 } from "react";
 import {
   ArrowLeftRight,
   ArrowRight,
   Check,
   ChevronDown,
-  ChevronUp,
+  FileDiff,
   Image as ImageIcon,
   Laptop,
-  Pencil,
+  MessageCircleQuestion,
   Plus,
   RefreshCw,
   Server,
@@ -23,7 +24,6 @@ import {
   Square,
   SquareCode,
   SquareTerminal,
-  Trash2,
   Upload,
   X,
 } from "lucide-react";
@@ -33,6 +33,8 @@ import { formatShortcut, matchesShortcut } from "../../platform";
 import { useImeCompositionGuard } from "../../utils/ime";
 import {
   LOCAL_HOST_ID,
+  type CompactionStatusEvent,
+  type ContextUsageSnapshot,
   type HandoffStrategy,
   type HostId,
   type HostKind,
@@ -42,6 +44,7 @@ import {
   type RuntimeView,
   type SharedSkill,
   type SlashCommandDescriptor,
+  type StagedRewindState,
   type UpdateFlowRuntimeOptionsInput,
 } from "../../types";
 import { Card, ModelBrandIcon, Popover, RuntimeBrandIcon } from "../ui";
@@ -54,12 +57,23 @@ import { formatContextWindowLabel } from "../../utils/modelCatalogFold";
 import { findFirstCommandPlaceholderRange } from "../../utils/runtimeAuthView";
 import { AttachmentFileIcon, classifyAttachment } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
+import {
+  ComposerQueueTray,
+  QueueModeMenuButton,
+  type ConfigureQueuePayload,
+} from "./ComposerQueueTray";
+import { ContextUsageControl } from "./ContextUsageControl";
 import { ModelOptionPopover } from "./ModelOptionPopover";
 import { PermissionModePicker } from "./PermissionModePicker";
+import { StagedRewindBanner } from "./RewindConfirmModal";
+import {
+  resolveTimelineActionAvailability,
+  shouldRouteSubmitToNativeFollowup,
+  shouldShowTurnDiffEntry,
+} from "./runtimeV3Capabilities";
 import {
   buildSlashMenuItems,
   detectSlashTrigger,
-  extractSlashCommandName,
   isSlashCommandText,
   replaceTextRange,
   searchSlashMenuItems,
@@ -137,11 +151,28 @@ interface Props {
   activeNodes?: Array<string | ActiveRunningNodeItem>;
   onClickActiveNode?: (nodeKey: string) => void;
   queuedMessages?: QueuedFollowupItem[];
+  queueHeld?: boolean;
   onInterrupt?: (force?: boolean) => Promise<void> | void;
   onQueueMessage?: (payload: { text: string; attachments: ChatAttachment[] }) => void;
   onSteerMessage?: (payload: { text: string; attachments: ChatAttachment[] }) => Promise<void> | void;
   onRemoveQueued?: (id: string) => void;
   onPromoteQueuedToSteer?: (item: QueuedFollowupItem) => void;
+  onResumeQueue?: () => void;
+  onClearQueue?: () => void;
+  onReorderQueued?: (id: string, direction: "up" | "down") => void;
+  onUpdateQueued?: (id: string, nextText: string) => void;
+  onEnqueueNativeFollowup?: (payload: {
+    text: string;
+    attachments: ChatAttachment[];
+  }) => Promise<boolean> | boolean;
+  onConfigureQueue?: (payload: ConfigureQueuePayload) => Promise<void> | void;
+  configuringQueue?: boolean;
+  nativeQueuedCount?: number;
+  /** Phase 3A：原生轮次 Diff 工具栏入口（仅 supports_turn_diff || turnDiffs.length > 0 展示） */
+  canShowTurnDiff?: boolean;
+  turnDiffOpen?: boolean;
+  turnDiffCount?: number;
+  onOpenTurnDiff?: () => void;
   /** 按会话隔离持久化输入草稿的键名（例如 `plain:${flowId}` 或 `flow:${flowId}`） */
   draftKey?: string;
   /** 仅在检测到跨运行时切换时显示紧凑的交接模式选择器 */
@@ -174,6 +205,25 @@ interface Props {
   onCommitRuntimeOptions?: (
     patch: Partial<UpdateFlowRuntimeOptionsInput>
   ) => Promise<void> | void;
+  /** Phase 3A：原生上下文占用、压缩与两阶段暂存回退控制 */
+  contextUsage?: ContextUsageSnapshot | null;
+  compactionStatus?: CompactionStatusEvent | null;
+  autoCompactionEnabled?: boolean | null;
+  compacting?: boolean;
+  togglingAutoCompaction?: boolean;
+  onCompactSession?: (instructions?: string | null) => Promise<boolean | void> | boolean | void;
+  onToggleAutoCompaction?: (enabled: boolean) => Promise<void> | void;
+  stagedRewind?: StagedRewindState | null;
+  stagedRewindBusy?: boolean;
+  onUnrevertStagedRewind?: () => Promise<void> | void;
+  onCommitStagedRewind?: () => Promise<void> | void;
+  /** Phase 3A：`/btw` 支线问答图标入口（主轮次运行期间同样可用，支持点击切换开关） */
+  canAskSideQuestion?: boolean;
+  sideQuestionOpen?: boolean;
+  onOpenSideQuestion?: () => void;
+  onToggleSideQuestion?: () => void;
+  /** 供支线浮层定位的输入栏外壳容器引用 */
+  composerAnchorRef?: RefObject<HTMLDivElement | null>;
   disabled?: boolean;
 }
 
@@ -365,11 +415,24 @@ export function ChatComposer({
   activeNodes = [],
   onClickActiveNode,
   queuedMessages = [],
+  queueHeld,
   onInterrupt,
   onQueueMessage,
   onSteerMessage,
   onRemoveQueued,
   onPromoteQueuedToSteer,
+  onResumeQueue,
+  onClearQueue,
+  onReorderQueued,
+  onUpdateQueued,
+  onEnqueueNativeFollowup,
+  onConfigureQueue,
+  configuringQueue = false,
+  nativeQueuedCount = 0,
+  canShowTurnDiff,
+  turnDiffOpen = false,
+  turnDiffCount = 0,
+  onOpenTurnDiff,
   draftKey,
   showHandoffPicker = false,
   handoffMode = "auto",
@@ -385,6 +448,22 @@ export function ChatComposer({
   flowScope = "workflow",
   modelOptionPreferences = [],
   onCommitRuntimeOptions,
+  contextUsage,
+  compactionStatus,
+  autoCompactionEnabled,
+  compacting = false,
+  togglingAutoCompaction = false,
+  onCompactSession,
+  onToggleAutoCompaction,
+  stagedRewind,
+  stagedRewindBusy = false,
+  onUnrevertStagedRewind,
+  onCommitStagedRewind,
+  canAskSideQuestion,
+  sideQuestionOpen = false,
+  onOpenSideQuestion,
+  onToggleSideQuestion,
+  composerAnchorRef,
   disabled = false,
 }: Props) {
   const { t } = useI18n();
@@ -409,7 +488,7 @@ export function ChatComposer({
   const [selectedCommand, setSelectedCommand] = useState<SlashMenuItem | null>(null);
   const [dismissedSlashKey, setDismissedSlashKey] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
-  const [queueExpanded, setQueueExpanded] = useState(true);
+  const [enqueuingNative, setEnqueuingNative] = useState(false);
   const [previewAtt, setPreviewAtt] = useState<ChatAttachment | null>(null);
   const [stoppingSince, setStoppingSince] = useState<number | null>(null);
   const [forceStopReady, setForceStopReady] = useState(false);
@@ -442,9 +521,39 @@ export function ChatComposer({
   const activeSupportedEfforts = activeModelObj?.supported_reasoning_efforts ?? [];
   const activePermissionModes = activeRuntime?.scan?.permission_modes ?? [];
   const activeDefaultPermissionMode = activeRuntime?.scan?.default_permission_mode ?? null;
-  const activeSupportsOrthogonalPlan = Boolean(
-    activeRuntime?.scan?.capabilities?.supports_orthogonal_plan
+  const activeCapabilities = activeRuntime?.scan?.capabilities ?? null;
+  const activeSupportsOrthogonalPlan = Boolean(activeCapabilities?.supports_orthogonal_plan);
+  const v3Availability = useMemo(
+    () => resolveTimelineActionAvailability(activeCapabilities, sessionSnap.hasNativeSession),
+    [activeCapabilities, sessionSnap.hasNativeSession]
   );
+  const effectiveContextUsage =
+    contextUsage !== undefined ? contextUsage : sessionSnap.contextUsage;
+  const effectiveCompactionStatus =
+    compactionStatus !== undefined ? compactionStatus : sessionSnap.compactionStatus;
+  const effectiveAutoCompaction =
+    autoCompactionEnabled !== undefined
+      ? autoCompactionEnabled
+      : sessionSnap.autoCompactionEnabled;
+  const effectiveStagedRewind =
+    stagedRewind !== undefined ? stagedRewind : sessionSnap.stagedRewind;
+  const effectiveCanAskSideQuestion =
+    canAskSideQuestion !== undefined ? canAskSideQuestion : v3Availability.canAskSideQuestion;
+  const effectiveQueueHeld = queueHeld !== undefined ? queueHeld : sessionSnap.queueHeld;
+  const canSteer = activeCapabilities !== null ? v3Availability.canSteer : !flowId;
+  const canNativeFollowup = v3Availability.canNativeFollowup;
+  const useNativeFollowup = canNativeFollowup && Boolean(onEnqueueNativeFollowup);
+  const canConfigureQueueMode = v3Availability.canConfigureQueueMode;
+  const effectiveCanShowTurnDiff =
+    canShowTurnDiff !== undefined
+      ? canShowTurnDiff
+      : shouldShowTurnDiffEntry(activeCapabilities, sessionSnap.turnDiffs.length);
+  const showCompactQueueModeInBar =
+    canConfigureQueueMode &&
+    Boolean(onConfigureQueue) &&
+    queuedMessages.length === 0 &&
+    !isBusy &&
+    nativeQueuedCount === 0;
   const effectivePermissionMode =
     sessionSnap.permissionMode ?? permissionModeProp ?? activeDefaultPermissionMode ?? null;
   const effectiveInteractionMode: InteractionMode = flowId
@@ -590,6 +699,9 @@ export function ChatComposer({
       pluginCommands,
       sharedSkills,
       supportsCompact,
+      capabilities: activeRuntime?.scan?.capabilities ?? null,
+      hasNativeSession: sessionSnap.hasNativeSession,
+      hasTurnDiffs: sessionSnap.turnDiffs.length > 0,
       isAtPromptStart: !selectedCommand && slashTrigger.rangeStart === 0,
     }).filter((item) => !hideModelPicker || item.command.trim().toLowerCase() !== "/model");
     return searchSlashMenuItems(available, slashTrigger.query);
@@ -598,6 +710,9 @@ export function ChatComposer({
     selectedCommand,
     selectedRuntimeId,
     activeRuntime?.display_name,
+    activeRuntime?.scan?.capabilities,
+    sessionSnap.hasNativeSession,
+    sessionSnap.turnDiffs.length,
     flowScope,
     effectiveProviderCommands,
     pluginCommands,
@@ -967,9 +1082,45 @@ export function ChatComposer({
     return trimmed ? `${selectedCommand.command} ${trimmed}` : selectedCommand.command;
   };
 
-  const handleQueueCurrent = () => {
+  const handleQueueCurrent = async () => {
     const combinedText = buildCombinedDraftText();
-    if ((!combinedText && attachments.length === 0) || !onQueueMessage) return;
+    if (!combinedText && attachments.length === 0) return;
+    const isSlash =
+      Boolean(selectedCommand) || isSlashCommandText(combinedText, attachments.length);
+    if (
+      shouldRouteSubmitToNativeFollowup({
+        isBusy,
+        isSending: sending,
+        canNativeFollowup: useNativeFollowup,
+        isSlash,
+      }) &&
+      onEnqueueNativeFollowup
+    ) {
+      if (enqueuingNative) return;
+      setEnqueuingNative(true);
+      try {
+        const ok = await onEnqueueNativeFollowup({
+          text: combinedText,
+          attachments: [...attachments],
+        });
+        // 仅原生入队确认成功后才清空草稿，失败时保留用户原文与附件绝不静默丢消息
+        if (ok !== false) {
+          setSelectedCommand(null);
+          setText("");
+          setCursorPos(0);
+          setAttachments([]);
+          setDismissedSlashKey(null);
+        }
+      } catch (err) {
+        onAttachmentError?.(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (mountedRef.current) {
+          setEnqueuingNative(false);
+        }
+      }
+      return;
+    }
+    if (!onQueueMessage) return;
     onQueueMessage({ text: combinedText, attachments: [...attachments] });
     setSelectedCommand(null);
     setText("");
@@ -980,11 +1131,11 @@ export function ChatComposer({
 
   const handleSteerCurrent = async () => {
     const combinedText = buildCombinedDraftText();
-    if ((!combinedText && attachments.length === 0) || !onSteerMessage) return;
+    if ((!combinedText && attachments.length === 0) || !onSteerMessage || !canSteer) return;
     // 斜杠命令等待当前轮次完成后发送，而非在轮次中途插入
     if (Boolean(selectedCommand) || isSlashCommandText(combinedText, attachments.length)) {
       if (onQueueMessage) {
-        handleQueueCurrent();
+        await handleQueueCurrent();
         onAttachmentError?.("斜杠命令需等待当前回合完成后执行，已加入待发送队列");
       }
       return;
@@ -1085,7 +1236,7 @@ export function ChatComposer({
     }
 
     if (isBusy || sending) {
-      handleQueueCurrent();
+      await handleQueueCurrent();
       return;
     }
 
@@ -1172,7 +1323,7 @@ export function ChatComposer({
       return;
     }
 
-    if (matchesShortcut(e, "composerSteer") && isBusy && onSteerMessage) {
+    if (matchesShortcut(e, "composerSteer") && isBusy && canSteer && onSteerMessage) {
       e.preventDefault();
       void handleSteerCurrent();
       return;
@@ -1262,7 +1413,16 @@ export function ChatComposer({
   );
 
   return (
-    <div ref={composerRef} className="zf-tl-composer-shell" onKeyDown={handleComposerKeyDown}>
+    <div
+      ref={(node) => {
+        composerRef.current = node;
+        if (composerAnchorRef) {
+          composerAnchorRef.current = node;
+        }
+      }}
+      className="zf-tl-composer-shell"
+      onKeyDown={handleComposerKeyDown}
+    >
       {normalizedActiveNodes.length > 0 && (
         <div className="zf-tl-active-nodes-bar" role="region" aria-label="正在运行的节点">
           <span className="zf-tl-active-nodes-label">
@@ -1294,120 +1454,27 @@ export function ChatComposer({
         </div>
       )}
 
-      {queuedMessages.length > 0 && (
-        <div className="zf-tl-queue-tray">
-          <button
-            type="button"
-            className="zf-tl-queue-head"
-            onClick={() => setQueueExpanded((v) => !v)}
-            aria-expanded={queueExpanded}
-          >
-            <span className="zf-tl-queue-head-left">
-              <span className="zf-tl-queue-title">待发送队列</span>
-              <span className="zf-tl-queue-count zf-tabular">{queuedMessages.length}</span>
-              <span className="zf-tl-queue-hint">当前轮次完成后自动发送</span>
-            </span>
-            <span className="zf-tl-queue-chevron">
-              {queueExpanded ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
-            </span>
-          </button>
-
-          {queueExpanded && (
-            <div className="zf-tl-queue-list">
-              {queuedMessages.map((q) => {
-                const qImages = q.attachments.filter((a) => isImageAttachment(a));
-                const qFiles = q.attachments.filter((a) => !isImageAttachment(a));
-                return (
-                  <div key={q.id} className="zf-tl-queue-item">
-                    <div className="zf-tl-queue-main">
-                      {qImages.length > 0 && (
-                        <div className="zf-tl-queue-thumbs">
-                          {qImages.slice(0, 2).map((img) => {
-                            const src = img.previewUrl || img.thumbnail_data_url;
-                            return (
-                              <button
-                                key={img.id}
-                                type="button"
-                                className="zf-tl-queue-thumb-btn"
-                                title={img.name}
-                                onClick={() => setPreviewAtt(img)}
-                              >
-                                {src ? (
-                                  <img src={src} alt={img.name} className="zf-tl-queue-thumb" />
-                                ) : (
-                                  <ImageIcon size={12} />
-                                )}
-                              </button>
-                            );
-                          })}
-                          {qImages.length > 2 && (
-                            <span className="zf-tl-queue-more">+{qImages.length - 2}</span>
-                          )}
-                        </div>
-                      )}
-                      {qFiles.length > 0 && (
-                        <span className="zf-tl-queue-file-pill" title={qFiles.map((f) => f.name).join(", ")}>
-                          <AttachmentFileIcon att={qFiles[0]} size={11} />
-                          <span>
-                            {qFiles.length === 1 ? qFiles[0].name : `${qFiles.length} 个文件`}
-                          </span>
-                        </span>
-                      )}
-                      <span className="zf-tl-queue-text" title={q.text}>
-                        {q.text || (q.attachments.length > 0 ? `附带 ${q.attachments.length} 个附件` : "")}
-                      </span>
-                    </div>
-
-                    <div className="zf-tl-queue-actions">
-                      {isBusy && onPromoteQueuedToSteer && (() => {
-                        const steerBlocked = extractSlashCommandName(q.text) !== null;
-                        return (
-                          <button
-                            type="button"
-                            className="zf-tl-queue-icon-btn"
-                            disabled={steerBlocked}
-                            title={
-                              steerBlocked
-                                ? t("slash.queuedInsertBlocked")
-                                : "立即插入当前运行中的编排会话"
-                            }
-                            aria-label="立即插入"
-                            onClick={() => {
-                              if (!steerBlocked) onPromoteQueuedToSteer(q);
-                            }}
-                          >
-                            <ArrowRight size={13} strokeWidth={1.5} />
-                          </button>
-                        );
-                      })()}
-                      <button
-                        type="button"
-                        className="zf-tl-queue-icon-btn"
-                        title="放回输入框编辑"
-                        aria-label="编辑队列消息"
-                        onClick={() => editQueuedItem(q)}
-                      >
-                        <Pencil size={12} />
-                      </button>
-                      {onRemoveQueued && (
-                        <button
-                          type="button"
-                          className="zf-tl-queue-icon-btn is-danger"
-                          title="移出队列"
-                          aria-label="移出队列"
-                          onClick={() => onRemoveQueued(q.id)}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
+      <ComposerQueueTray
+        items={queuedMessages}
+        isBusy={isBusy}
+        queueHeld={effectiveQueueHeld}
+        canSteer={canSteer}
+        canConfigureQueueMode={canConfigureQueueMode}
+        queueSteeringMode={sessionSnap.queueSteeringMode}
+        queueFollowupMode={sessionSnap.queueFollowupMode}
+        configuringQueue={configuringQueue}
+        nativeQueuedCount={nativeQueuedCount}
+        disabled={disabled}
+        onResumeQueue={onResumeQueue}
+        onClearQueue={onClearQueue}
+        onReorderQueued={onReorderQueued}
+        onUpdateQueued={onUpdateQueued}
+        onRemoveQueued={onRemoveQueued}
+        onPromoteQueuedToSteer={onPromoteQueuedToSteer}
+        onConfigureQueue={onConfigureQueue}
+        onPreviewAttachment={setPreviewAtt}
+        onFallbackEditInComposer={editQueuedItem}
+      />
 
       {showPendingRestartHint && (
         <div className="zf-composer-restart-hint" role="status" aria-live="polite">
@@ -1415,6 +1482,13 @@ export function ChatComposer({
           <span>{t("runtime.pendingRestartNotice")}</span>
         </div>
       )}
+
+      <StagedRewindBanner
+        stagedRewind={effectiveStagedRewind}
+        busy={stagedRewindBusy}
+        onUnrevert={onUnrevertStagedRewind}
+        onCommit={onCommitStagedRewind}
+      />
 
       <Card
         variant="elevated"
@@ -1916,17 +1990,84 @@ export function ChatComposer({
           </div>
 
           <div className="zf-composer-submit-group">
-            {isBusy && hasDraft && (
+            {effectiveCanShowTurnDiff && onOpenTurnDiff && (
+              <button
+                type="button"
+                className={`zf-ctx-ring-trigger ${turnDiffOpen ? "is-active" : ""}`.trim()}
+                title={t("runtimeV3.turnDiff.title")}
+                aria-label={t("runtimeV3.turnDiff.title")}
+                aria-pressed={turnDiffOpen}
+                onClick={onOpenTurnDiff}
+              >
+                <FileDiff size={14} strokeWidth={1.5} aria-hidden="true" />
+                {turnDiffCount > 0 && (
+                  <span className="zf-ctx-ring-pct zf-tabular">{turnDiffCount}</span>
+                )}
+              </button>
+            )}
+
+            {showCompactQueueModeInBar && onConfigureQueue && (
+              <QueueModeMenuButton
+                compact
+                steeringMode={sessionSnap.queueSteeringMode}
+                followupMode={sessionSnap.queueFollowupMode}
+                busy={configuringQueue}
+                disabled={disabled}
+                onConfigureQueue={onConfigureQueue}
+              />
+            )}
+
+            {effectiveCanAskSideQuestion && (onToggleSideQuestion || onOpenSideQuestion) && (
+              <button
+                type="button"
+                className={`zf-btw-icon-trigger ${sideQuestionOpen ? "is-active" : ""}`.trim()}
+                title={t("runtimeV3.sideQuestion.title")}
+                aria-label={t("runtimeV3.sideQuestion.title")}
+                aria-pressed={sideQuestionOpen}
+                onClick={onToggleSideQuestion ?? onOpenSideQuestion}
+              >
+                <MessageCircleQuestion size={14} strokeWidth={1.5} aria-hidden="true" />
+              </button>
+            )}
+
+            {flowId && (
+              <ContextUsageControl
+                visible={v3Availability.showContextRing}
+                contextUsage={effectiveContextUsage}
+                compactionStatus={effectiveCompactionStatus}
+                canCompact={v3Availability.canCompact}
+                canCompactWithInstructions={v3Availability.canCompactWithInstructions}
+                canToggleAutoCompaction={v3Availability.canToggleAutoCompaction}
+                autoCompactionEnabled={effectiveAutoCompaction}
+                compacting={compacting}
+                togglingAutoCompaction={togglingAutoCompaction}
+                disabled={disabled}
+                onCompact={onCompactSession}
+                onToggleAutoCompaction={onToggleAutoCompaction}
+              />
+            )}
+
+            {isBusy && hasDraft && (() => {
+              const draftIsSlash =
+                Boolean(selectedCommand) ||
+                isSlashCommandText(buildCombinedDraftText(), attachments.length);
+              const showNativeAction = useNativeFollowup && !draftIsSlash;
+              return (
               <>
                 <button
                   type="button"
                   className="zf-tl-ghost-text"
-                  title="加入待发送队列 (Enter)"
-                  onClick={handleQueueCurrent}
+                  disabled={enqueuingNative}
+                  title={
+                    showNativeAction
+                      ? `${t("runtimeV3.queue.enqueueNative")} (Enter)`
+                      : "加入待发送队列 (Enter)"
+                  }
+                  onClick={() => void handleQueueCurrent()}
                 >
-                  排队
+                  {showNativeAction ? t("runtimeV3.queue.enqueueNative") : "排队"}
                 </button>
-                {onSteerMessage && (
+                {canSteer && onSteerMessage && (
                   <button
                     type="button"
                     className="zf-tl-ghost-text is-accent"
@@ -1937,7 +2078,8 @@ export function ChatComposer({
                   </button>
                 )}
               </>
-            )}
+              );
+            })()}
 
             {isBusy && onInterrupt ? (
               forceStopReady ? (

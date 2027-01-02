@@ -1356,9 +1356,7 @@ impl WorkflowEngine {
                             model_id: prev_model.map(ToString::to_string),
                             synced_transcript_id: latest_subagent_id,
                             bound_at: now.clone(),
-                            last_input_tokens: None,
-                            account_fingerprint: None,
-                            agent_id: None,
+                            ..Default::default()
                         },
                     );
                     rec.updated_at = now;

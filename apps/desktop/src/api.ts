@@ -90,6 +90,7 @@ import {
   FlowRecord,
   FlowReplayReport,
   FlowRuntimeOptionsResult,
+  FlowRuntimeV3State,
   FsDirListing,
   FsFileContent,
   FsSearchHit,
@@ -127,10 +128,13 @@ import {
   PluginDescriptor,
   PluginExtensionSnapshot,
   PromptTemplateItem,
+  QueueDeliveryMode,
   RemoteProbeResult,
   RenderPluginUiInput,
   ResiliencePolicy,
   RespondRuntimePermissionResult,
+  RewindAction,
+  RewindOrchestratorOutcome,
   RsiProposalRecord,
   RuntimeConfigInput,
   RuntimeCommandsResult,
@@ -143,6 +147,8 @@ import {
   SharedMcpServer,
   SharedSkill,
   SharedTemplateInput,
+  SideQuestionOutcome,
+  SideQuestionTurn,
   StudioCopilotApprovalEventPayload,
   StudioCopilotChatRequest,
   StudioCopilotChatResponse,
@@ -156,6 +162,7 @@ import {
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
+  TurnDiffRecord,
   UiSlotKind,
   UpdateFlowRuntimeOptionsInput,
   UsageSettings,
@@ -706,6 +713,100 @@ export const api = {
           ...(hostId ? { hostId } : {}),
         })
       : mockBackend.stopSubagent(flowId, subagentId),
+  getFlowRuntimeV3State: (flowId: string, hostId?: HostId) =>
+    isTauriEnv()
+      ? call<FlowRuntimeV3State>("get_flow_runtime_v3_state", {
+          flowId,
+          ...(hostId ? { hostId } : {}),
+        })
+      : mockBackend.getFlowRuntimeV3State(flowId),
+  compactOrchestratorSession: (
+    flowId: string,
+    instructions?: string | null,
+    hostId?: HostId
+  ) =>
+    isTauriEnv()
+      ? call<void>("compact_orchestrator_session", {
+          flowId,
+          instructions: instructions ?? null,
+          ...(hostId ? { hostId } : {}),
+        })
+      : mockBackend.compactOrchestratorSession(flowId, instructions ?? null),
+  setOrchestratorAutoCompaction: (flowId: string, enabled: boolean, hostId?: HostId) =>
+    isTauriEnv()
+      ? call<void>("set_orchestrator_auto_compaction", {
+          flowId,
+          enabled,
+          ...(hostId ? { hostId } : {}),
+        })
+      : mockBackend.setOrchestratorAutoCompaction(flowId, enabled),
+  rewindOrchestratorTurnV3: (
+    flowId: string,
+    targetTranscriptId: number,
+    revertFiles = false,
+    action: RewindAction = "apply",
+    hostId?: HostId
+  ) =>
+    isTauriEnv()
+      ? call<RewindOrchestratorOutcome>("rewind_orchestrator_turn_v3", {
+          flowId,
+          targetTranscriptId,
+          revertFiles,
+          action,
+          ...(hostId ? { hostId } : {}),
+        })
+      : mockBackend.rewindOrchestratorTurnV3(flowId, targetTranscriptId, revertFiles, action),
+  askSideQuestion: (
+    flowId: string,
+    question: string,
+    history?: SideQuestionTurn[],
+    hostId?: HostId
+  ) =>
+    isTauriEnv()
+      ? call<SideQuestionOutcome>("ask_side_question", {
+          flowId,
+          question,
+          history: history ?? [],
+          ...(hostId ? { hostId } : {}),
+        })
+      : mockBackend.askSideQuestion(flowId, question, history ?? []),
+  enqueueNativeFollowup: (
+    flowId: string,
+    message: string,
+    attachments?: ChatAttachmentUpload[],
+    hostId?: HostId
+  ) =>
+    isTauriEnv()
+      ? call<void>("enqueue_native_followup", {
+          flowId,
+          message,
+          attachments: attachments ?? [],
+          ...(hostId ? { hostId } : {}),
+        })
+      : mockBackend.enqueueNativeFollowup(flowId, message, attachments ?? []),
+  configureNativeQueue: (
+    flowId: string,
+    steeringMode?: QueueDeliveryMode | null,
+    followupMode?: QueueDeliveryMode | null,
+    clear = false,
+    hostId?: HostId
+  ) =>
+    isTauriEnv()
+      ? call<void>("configure_native_queue", {
+          flowId,
+          steeringMode: steeringMode ?? null,
+          followupMode: followupMode ?? null,
+          clear,
+          ...(hostId ? { hostId } : {}),
+        })
+      : mockBackend.configureNativeQueue(flowId, steeringMode ?? null, followupMode ?? null, clear),
+  getSessionTurnDiffs: (flowId: string, hostId?: HostId) =>
+    isTauriEnv()
+      ? call<TurnDiffRecord[]>("get_session_turn_diffs", {
+          flowId,
+          ...(hostId ? { hostId } : {}),
+        })
+      : mockBackend.getSessionTurnDiffs(flowId),
   revertOrchestratorTurn: (workspaceId: string, flowId: string, transcriptItemId: number) =>
     isTauriEnv()
       ? call<number>("revert_orchestrator_turn", { workspaceId, flowId, transcriptItemId })
@@ -714,10 +815,20 @@ export const api = {
     isTauriEnv()
       ? call<TranscriptItemRecord>("clear_orchestrator_session", { workspaceId, flowId })
       : mockBackend.clearOrchestratorSession(workspaceId, flowId),
-  forkOrchestratorTurn: (workspaceId: string, flowId: string, transcriptItemId: number) =>
+  forkOrchestratorTurn: (
+    workspaceId: string,
+    flowId: string,
+    transcriptItemId: number,
+    newTitle?: string | null
+  ) =>
     isTauriEnv()
-      ? call<FlowRecord>("fork_orchestrator_turn", { workspaceId, flowId, transcriptItemId })
-      : mockBackend.forkOrchestratorTurn(workspaceId, flowId, transcriptItemId),
+      ? call<FlowRecord>("fork_orchestrator_turn", {
+          workspaceId,
+          flowId,
+          transcriptItemId,
+          newTitle: newTitle ?? null,
+        })
+      : mockBackend.forkOrchestratorTurn(workspaceId, flowId, transcriptItemId, newTitle ?? null),
   sendOrchestratorFollowup: (
     workspaceId: string,
     flowId: string,

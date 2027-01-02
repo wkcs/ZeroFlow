@@ -1,19 +1,22 @@
 //! Google Antigravity (`agy`) CLI Runtime 适配器（`agy acp` v3 长驻热会话 + `--gemini-dir` 受管 Overlay Hooks + 原生 MCP / Skill 目录）。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Map, Value};
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    AuthState, AuthStatus,
-    EnvPair, HookCapabilities, HookEventKind, HookSpec, ModelDescriptor, PermissionEnforcement,
-    PermissionModeDescriptor, RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode,
-    SlashCommandDescriptor, SteeringMode, TransportMode,
+    AuthState, AuthStatus, EnvPair, HookCapabilities, HookEventKind, HookSpec, ModelDescriptor,
+    PermissionEnforcement, PermissionModeDescriptor, RewindSupport, RuntimeCapability, RuntimeInfo,
+    SessionOpenSpec, SideQuestionMode, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode,
+    TransportMode,
 };
 use zf_runtime_kit::acp::{probe_acp_catalog_with_cwd, probe_acp_commands};
 use zf_runtime_kit::acp_modes::resolve_acp_permission_modes_with_fallback;
 use zf_runtime_kit::acp_v3::{AcpWarmConfig, AcpWarmSession};
+use zf_runtime_kit::acp_v3_native::{has_compact_slash_command, AcpCompactPolicy, AcpDialectHooks};
 use zf_runtime_kit::auth_probe::{
     inspect_json_credentials, lookup_env_override, resolve_env_home, JsonCredentialPresence,
 };
@@ -28,6 +31,33 @@ use zpf_sdk::prelude::*;
 
 const AGY_BIN_CANDIDATES: &[&str] = &["agy"];
 const AGY_SKIP_PERMISSIONS_MODE: &str = "dangerously-skip-permissions";
+
+type BinaryMetaKey = (PathBuf, Option<(u64, Option<SystemTime>)>);
+
+fn binary_meta_key(bin: &Path) -> BinaryMetaKey {
+    let meta = std::fs::metadata(bin)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    (bin.to_path_buf(), meta)
+}
+
+fn agy_probed_compact_cache() -> &'static Mutex<HashMap<BinaryMetaKey, bool>> {
+    static CACHE: OnceLock<Mutex<HashMap<BinaryMetaKey, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_agy_probed_compact(bin: &Path, enabled: bool) {
+    if let Ok(mut map) = agy_probed_compact_cache().lock() {
+        map.insert(binary_meta_key(bin), enabled);
+    }
+}
+
+fn lookup_agy_probed_compact(bin: &Path) -> Option<bool> {
+    agy_probed_compact_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&binary_meta_key(bin)).copied())
+}
 
 fn agy_extra_bin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -56,23 +86,22 @@ pub fn agy_launch_only_permission_modes() -> Vec<PermissionModeDescriptor> {
 }
 
 /// 生成诚实的 Antigravity (`agy acp`) v3 运行时能力声明。
-pub fn agy_capabilities(supports_reasoning_effort: bool, supports_steering: bool) -> RuntimeCapability {
+pub fn agy_capabilities(
+    supports_reasoning_effort: bool,
+    supports_compact: bool,
+) -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::Acp,
         supports_resume: true,
-        supports_fork: false,
+        supports_fork: true,
         supports_followup: true,
-        steering: if supports_steering {
-            SteeringMode::InjectLive
-        } else {
-            SteeringMode::None
-        },
+        steering: SteeringMode::InjectLive,
         supports_mcp: true,
         supports_tool_policy: true,
         supports_reasoning_effort,
-        supports_compact: false,
-        supports_compact_instructions: false,
-        supports_context_usage: false,
+        supports_compact,
+        supports_compact_instructions: supports_compact,
+        supports_context_usage: true,
         supports_orthogonal_plan: false,
         supports_native_subagents: true,
         supports_stop_subagent: false,
@@ -87,6 +116,13 @@ pub fn agy_capabilities(supports_reasoning_effort: bool, supports_steering: bool
             session_start: true,
             pre_compact: false,
         },
+        rewind: RewindSupport::HistoryOnly,
+        supports_staged_rewind: false,
+        side_question: SideQuestionMode::EphemeralFork,
+        supports_turn_diff: false,
+        supports_auto_compaction_toggle: false,
+        supports_native_followup_queue: false,
+        supports_queue_mode: false,
     }
 }
 
@@ -542,7 +578,7 @@ impl Adapter for AgyRuntimeImpl {
             acp_supports_effort,
             native_modes,
             native_default,
-            supports_steering,
+            supports_compact,
             slash_commands,
         ) = if online {
             let b = bin.as_deref().unwrap();
@@ -564,17 +600,23 @@ impl Adapter for AgyRuntimeImpl {
                 }
                 _ => Vec::new(),
             };
-            let (acp_models, acp_effort, modes, def_mode, steering, cmds) = match acp_cat {
+            let (acp_models, acp_effort, modes, def_mode, cmds) = match acp_cat {
                 Some(c) => (
                     c.models,
                     c.supports_reasoning_effort,
                     c.permission_modes,
                     c.default_permission_mode,
-                    c.supports_steering,
                     c.slash_commands,
                 ),
-                None => (Vec::new(), false, Vec::new(), None, false, Vec::new()),
+                None => (Vec::new(), false, Vec::new(), None, Vec::new()),
             };
+            // 默认支持原生 /compact；仅当动态探测到非空 ACP 命令表且不包含 `compact` 时诚实降级
+            let supports_compact = if cmds.is_empty() {
+                true
+            } else {
+                has_compact_slash_command(&cmds)
+            };
+            record_agy_probed_compact(b, supports_compact);
             let final_models = if !cli_models.is_empty() {
                 cli_models
             } else {
@@ -587,11 +629,11 @@ impl Adapter for AgyRuntimeImpl {
                 acp_effort,
                 modes,
                 def_mode,
-                steering,
+                supports_compact,
                 merged_cmds,
             )
         } else {
-            (Vec::new(), false, Vec::new(), None, false, Vec::new())
+            (Vec::new(), false, Vec::new(), None, true, Vec::new())
         };
 
         let supports_effort = acp_supports_effort
@@ -614,7 +656,7 @@ impl Adapter for AgyRuntimeImpl {
             } else {
                 "未检测到 agy CLI".into()
             }),
-            capabilities: agy_capabilities(supports_effort, supports_steering),
+            capabilities: agy_capabilities(supports_effort, supports_compact),
             permission_modes,
             default_permission_mode,
             models,
@@ -673,6 +715,7 @@ impl Adapter for AgyRuntimeImpl {
         .then(|| AGY_SKIP_PERMISSIONS_MODE.to_string());
         let model = (!spec.model.trim().is_empty() && spec.model != "default")
             .then(|| spec.model.clone());
+        let initial_compact = lookup_agy_probed_compact(&binary).unwrap_or(true);
         let cfg = AcpWarmConfig {
             binary,
             args,
@@ -704,6 +747,19 @@ impl Adapter for AgyRuntimeImpl {
             launched_with_restart_only_mode: launched_skip,
             effort_requires_restart_if_unsupported_live: false,
             resource_guard: Some(Box::new(prepared)),
+            dialect: AcpDialectHooks {
+                ignore_usage_during_compaction: true,
+                prompt_steers: true,
+                compact_via_slash: initial_compact,
+                compact_policy: AcpCompactPolicy::DefaultEnabledUnlessOmitted {
+                    initial_enabled: initial_compact,
+                },
+                compact_supports_instructions: true,
+                fork_rpc_method: Some("session/fork"),
+                rewind_via_agy_fork_meta: true,
+                extract_tool_diff: None,
+                model_context_window_hint: None,
+            },
         };
 
         match AcpWarmSession::open(cfg).await {
@@ -1154,5 +1210,166 @@ sys.exit(1)
             assert_ne!(info.auth.state, AuthState::Authenticated);
             assert_eq!(info.auth.state, expected, "载荷 {payload} 判定异常: {:?}", info.auth);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_native_v3_2_capabilities_prompt_steers_and_fork_point_rewind() {
+        use std::os::unix::fs::PermissionsExt;
+        use zf_contracts::zeroflow_runtime::types::{
+            AgentEvent, CheckpointRef, RewindAction, RewindRequest,
+        };
+        use zpf_sdk::InvokeOpts;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_agy = tmp.path().join("fake-agy-native");
+        std::fs::write(
+            &fake_agy,
+            r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("agy 1.4.0")
+    sys.exit(0)
+if args == ["models"]:
+    print("auto/gemini-4-neon:high\tGemini 4 Neon")
+    sys.exit(0)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {})
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        # 故意下发不含 compact 的动态命令列表，验证 probe 动态降级 supports_compact=false
+        print(json.dumps({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"agy-n1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":"Review"}]}}
+        }), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"agy-n1"}}), flush=True)
+    elif method in ("session/set_model", "session/set_config_option", "session/close"):
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+    elif method == "session/fork":
+        air = params.get("_meta", {}).get("jetbrains.air.fork", {})
+        assert air.get("version") == 1 and air.get("messageFingerprint"), f"missing air fork meta: {params}"
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"agy-rewound-2"}}), flush=True)
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if text == "wait-steer":
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-n1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"go"}}}}), flush=True)
+            steer_req = json.loads(sys.stdin.readline().strip())
+            assert steer_req.get("method") == "session/prompt", f"expected prompt_steers, got {steer_req}"
+            print(json.dumps({"jsonrpc":"2.0","id":steer_req["id"],"result":{"stopReason":"end_turn"}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let info = AgyRuntimeImpl
+            .probe_with_config(Some(fake_agy.display().to_string()), vec![])
+            .await
+            .unwrap();
+        assert!(info.capabilities.supports_context_usage);
+        assert!(info.capabilities.supports_fork);
+        assert_eq!(info.capabilities.rewind, RewindSupport::HistoryOnly);
+        assert_eq!(info.capabilities.side_question, SideQuestionMode::EphemeralFork);
+        assert_eq!(info.capabilities.steering, SteeringMode::InjectLive);
+        assert!(!info.capabilities.supports_compact, "命令表缺少 compact 时必须降级");
+        assert!(!info.capabilities.supports_compact_instructions);
+
+        let mut spec = sample_open_spec(tmp.path(), &tmp.path().join("stage-n"), None);
+        spec.binary_path = Some(fake_agy.display().to_string());
+        spec.extra_args.clear();
+        spec.skill_roots.clear();
+        spec.reasoning_effort = None;
+
+        let sess = match AgyRuntimeImpl.open_session(spec).await.unwrap() {
+            WitResult::Ok(s) => s,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+        let compact_rejected = sess.compact(None, InvokeOpts::default()).await.unwrap();
+        assert!(
+            matches!(compact_rejected, WitResult::Err(_)),
+            "Agy 收到不含 compact 的非空命令表后 compact() 必返 Err: {compact_rejected:?}"
+        );
+        let mut rx = sess.events(InvokeOpts::default()).await.unwrap();
+        let tid = match sess
+            .start_turn(
+                TurnRequest {
+                    prompt: "wait-steer".into(),
+                    attachments: vec![],
+                    model_override: None,
+                    reasoning_effort_override: None,
+                    permission_mode_override: None,
+                    interaction_mode_override: None,
+                    extra_options_override: vec![],
+                    system_note: None,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+        let mut cp_opt: Option<CheckpointRef> = None;
+        let mut steered = false;
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            match ev {
+                AgentEvent::CheckpointRecorded(cp) => cp_opt = Some(cp),
+                AgentEvent::TextDelta(_) if !steered => {
+                    let st = sess
+                        .steer_turn(tid.clone(), "redirect".into(), vec![], InvokeOpts::default())
+                        .await
+                        .unwrap();
+                    assert!(matches!(st, WitResult::Ok(())));
+                    steered = true;
+                }
+                AgentEvent::TurnCompleted(done) if done.turn_id == tid => break,
+                AgentEvent::TurnFailed(f) => panic!("{:?}", f.error),
+                _ => {}
+            }
+        }
+        let cp = cp_opt.expect("Agy 必须记录 CheckpointRecorded");
+        let deny_files = sess
+            .rewind(
+                RewindRequest {
+                    action: RewindAction::Apply,
+                    checkpoint: Some(cp.clone()),
+                    revert_files: true,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(deny_files, WitResult::Err(_)));
+
+        let ok_rew = sess
+            .rewind(
+                RewindRequest {
+                    action: RewindAction::Apply,
+                    checkpoint: Some(cp),
+                    revert_files: false,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            ok_rew,
+            WitResult::Ok(ref r) if r.new_session_id.as_deref() == Some("agy-rewound-2") && !r.files_reverted
+        ));
+        let _ = sess.close(InvokeOpts::default()).await.unwrap();
     }
 }

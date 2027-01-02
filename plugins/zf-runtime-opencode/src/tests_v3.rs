@@ -405,3 +405,85 @@ for line in sys.stdin:
     assert_eq!(res.slash_commands.len(), 1);
     assert!(res.supports_steering);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_3a_acp_rejects_compact_even_when_server_broadcasts_compact_command() {
+    use zf_contracts::zeroflow_runtime::types::{InteractionMode, SessionOpenSpec, ToolPolicySpec};
+    use zpf_codec::WitResult;
+    use zpf_sdk::InvokeOpts;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let user_cfg = tmp.path().join("user-oc");
+    std::fs::create_dir_all(&user_cfg).unwrap();
+    let fake_oc = tmp.path().join("fake-opencode-compact-disabled");
+    write_executable(
+        &fake_oc,
+        r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("opencode v2.6.7")
+    sys.exit(0)
+if args == ["acp", "--help"]:
+    print("Usage: opencode acp")
+    sys.exit(0)
+if args and args[0] == "acp":
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        mid = msg.get("id")
+        method = msg.get("method")
+        if method == "initialize":
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+        elif method == "session/new":
+            print(json.dumps({
+                "jsonrpc":"2.0","method":"session/update",
+                "params":{"sessionId":"oc-c1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact"}]}}
+            }), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"oc-c1"}}), flush=True)
+        elif method in ("session/close", "session/delete"):
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+"#,
+    );
+
+    let spec = SessionOpenSpec {
+        cwd: tmp.path().display().to_string(),
+        stage_dir: tmp.path().join("stage").display().to_string(),
+        model: "default".into(),
+        reasoning_effort: None,
+        permission_mode: None,
+        interaction_mode: InteractionMode::Default,
+        extra_options: vec![],
+        binary_path: Some(fake_oc.display().to_string()),
+        extra_args: vec![],
+        system_prompt: String::new(),
+        env: vec![EnvPair {
+            key: "OPENCODE_CONFIG_DIR".into(),
+            value: user_cfg.display().to_string(),
+        }],
+        mcp_servers: vec![],
+        hooks: vec![],
+        skill_roots: vec![],
+        tool_policy: ToolPolicySpec {
+            allow_shell: true,
+            allow_file_write: true,
+            allowed_tools: vec![],
+            disallowed_tools: vec![],
+            zf_bin_path: String::new(),
+        },
+        resume_session_id: None,
+    };
+    let sess = match OpenCodeRuntimeImpl.open_session(spec).await.unwrap() {
+        WitResult::Ok(s) => s,
+        WitResult::Err(e) => panic!("{e}"),
+    };
+    let res = sess.compact(None, InvokeOpts::default()).await.unwrap();
+    assert!(
+        matches!(res, WitResult::Err(_)),
+        "OpenCode 3A 声明 supports_compact=false，即使服务端广播 compact 命令仍必返 Err: {res:?}"
+    );
+    let _ = sess.close(InvokeOpts::default()).await.unwrap();
+}

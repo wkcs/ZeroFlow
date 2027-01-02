@@ -319,15 +319,23 @@ nodes:
     assert_eq!(completed_detail.flow.status, "completed");
 
     // 7a. 校验编排会话退回与停止能力（前文发送 3 轮本地指令：/status、/recover、/status，共 6 条消息）
+    // Phase 3A 红线：stub 运行时声明 rewind=none，必须诚实拒绝回退并完整保留 6 条记录，严禁假回退删库
     let orch_msgs = state
         .svc_list_transcripts("flow-ui-001", Some("orchestrator"), None)
         .unwrap();
     assert_eq!(orch_msgs.len(), 6);
-    let deleted = state
+    let revert_err = state
         .svc_revert_orchestrator_turn(&ws.id, "flow-ui-001", orch_msgs[0].id)
         .await
+        .expect_err("stub(rewind=none) 必须诚实拒绝回退，严禁降级仅删本地记录");
+    assert!(
+        revert_err.contains("rewind=none") || revert_err.contains("不支持原生会话回退"),
+        "unexpected revert_err: {revert_err}"
+    );
+    let orch_msgs_after = state
+        .svc_list_transcripts("flow-ui-001", Some("orchestrator"), None)
         .unwrap();
-    assert_eq!(deleted, 6);
+    assert_eq!(orch_msgs_after.len(), 6, "拒绝回退后 SQLite 对话记录必须完整保留");
     let _ = state
         .svc_interrupt_orchestrator(&ws.id, "flow-ui-001")
         .await
@@ -814,23 +822,15 @@ nodes:
         .unwrap_err();
     assert!(traversal_err.contains("非法"));
 
-    // 5. 从 AI 回复节点真实分支出独立工作流：复制对话历史与附件文件，原流不受影响
-    let forked = state
+    // 5. Phase 3A 红线：stub 运行时声明 supports_fork=false，svc_fork_orchestrator_turn 必须诚实拒绝，严禁伪造本地拷贝分叉
+    let fork_err = state
         .svc_fork_orchestrator_turn(&ws.id, &flow.flow_id, reply.id)
         .await
-        .unwrap();
-    assert_ne!(forked.flow_id, flow.flow_id);
-    assert!(forked.inputs_json.contains("(分支)"));
-    let forked_msgs = state
-        .svc_list_transcripts(&forked.flow_id, Some("orchestrator"), None)
-        .unwrap();
-    assert_eq!(forked_msgs.len(), 2);
-    assert_eq!(forked_msgs[0].content, "分析下这个文件和截图 [SIM:ECHO]");
-    let forked_img = state
-        .svc_get_chat_attachment(&ws.id, &forked.flow_id, img_rel)
-        .await
-        .unwrap();
-    assert_eq!(forked_img.content, png_b64);
+        .expect_err("stub(supports_fork=false) 必须诚实拒绝原生分叉");
+    assert!(
+        fork_err.contains("supports_fork=false") || fork_err.contains("不支持原生会话分叉"),
+        "unexpected fork_err: {fork_err}"
+    );
 
     state.shutdown().await;
 }
@@ -1247,6 +1247,13 @@ nodes:
                 session_start: true,
                 pre_compact: true,
             },
+            rewind: zf_contracts::zeroflow_runtime::types::RewindSupport::None,
+            supports_staged_rewind: false,
+            side_question: zf_contracts::zeroflow_runtime::types::SideQuestionMode::None,
+            supports_turn_diff: false,
+            supports_auto_compaction_toggle: false,
+            supports_native_followup_queue: false,
+            supports_queue_mode: false,
         },
         resolved_skills: &[],
         available_extra_skills: &[],
@@ -2104,6 +2111,259 @@ async fn runtime_v3_phase2_extra_options_preferences_and_commands_updated_parity
 
     let req_shutdown = encode_wire_frame(&WireMessage::Request {
         id: 104,
+        method: "shutdown".into(),
+        params: serde_json::json!({}),
+    })
+    .unwrap();
+    client_write.write_all(&req_shutdown).await.unwrap();
+    client_write.flush().await.unwrap();
+    srv_task.await.unwrap();
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase3a_native_v3_rpcs_local_and_remote_e2e() {
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use zeroflow_desktop::state::HostHub;
+    use zf_store::TurnDiffRecord;
+    use zf_workbench::protocol::{decode_wire_frame, encode_wire_frame, WireMessage};
+    use zf_workbench::server::serve_io;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app_data = dir.path().join("app_data");
+    let ws_dir = dir.path().join("ws_p3a");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let state = Arc::new(
+        DesktopAppState::boot_with_extra_plugins(
+            app_data,
+            repo_root(),
+            &[("zf.test.stub", &stub_runtime::PLUGIN)],
+        )
+        .await
+        .unwrap(),
+    );
+    let hub = HostHub::new(Arc::clone(&state));
+    let ws = state
+        .svc_register_workspace("三期A端到端仓", &ws_dir.display().to_string())
+        .unwrap();
+
+    // 使用 stub 启动一个 PlainChat 会话并发送一轮消息，建立原生 session 绑定
+    let flow = state
+        .svc_start_plain_chat(&ws.id, Some("stub"), Some("stub/v1"), None)
+        .await
+        .unwrap();
+    let reply = state
+        .svc_chat_orchestrator_with_attachments(
+            &ws.id,
+            &flow.flow_id,
+            "验证三期 A RPC 端到端 [SIM:ECHO]",
+            &[],
+            Some("stub"),
+            Some("stub/v1"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(reply.content.contains("StubRuntime"));
+
+    // 预置一条 turn_diff 记录用于验证 get_session_turn_diffs 端到端返回
+    state
+        .store
+        .upsert_turn_diff(&TurnDiffRecord {
+            flow_id: flow.flow_id.clone(),
+            scope_key: "_orchestrator".into(),
+            turn_id: "stub-turn-1".into(),
+            runtime_id: "stub".into(),
+            unified_diff: Some("diff --git a/README.md b/README.md\n+phase3a".into()),
+            files_json: serde_json::json!([{
+                "path": "README.md",
+                "old_path": null,
+                "status": "modified",
+                "unified_diff": "+phase3a",
+                "additions": 1,
+                "deletions": 0
+            }])
+            .to_string(),
+            is_cumulative: false,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+
+    // 1. 本地 HostHub RPC：get_flow_runtime_v3_state 应返回 stub 活跃会话状态
+    let v3_state = hub
+        .call_host(
+            "local",
+            "get_flow_runtime_v3_state",
+            serde_json::json!({ "flow_id": flow.flow_id }),
+        )
+        .await
+        .expect("本地 get_flow_runtime_v3_state 应成功");
+    assert_eq!(v3_state["flow_id"], flow.flow_id);
+    assert_eq!(v3_state["active_runtime_id"], "stub");
+    assert_eq!(v3_state["has_native_session"], true);
+
+    // 2. 本地 HostHub RPC：get_session_turn_diffs 应返回解析后的文件 diff 列表
+    let diffs = hub
+        .call_host(
+            "local",
+            "get_session_turn_diffs",
+            serde_json::json!({ "flow_id": flow.flow_id }),
+        )
+        .await
+        .expect("本地 get_session_turn_diffs 应成功");
+    let diffs_arr = diffs.as_array().unwrap();
+    assert_eq!(diffs_arr.len(), 1);
+    assert_eq!(diffs_arr[0]["turn_id"], "stub-turn-1");
+    assert_eq!(diffs_arr[0]["files"][0]["path"], "README.md");
+    assert_eq!(diffs_arr[0]["files"][0]["additions"], 1);
+
+    // 3. 本地 HostHub RPC：rewind_orchestrator_turn_v3 在 stub(rewind=none) 上必须诚实拒绝且零删除记录
+    let msgs_before = state
+        .svc_list_transcripts(&flow.flow_id, Some("orchestrator"), None)
+        .unwrap();
+    assert_eq!(msgs_before.len(), 2);
+    let rewind_err = hub
+        .call_host(
+            "local",
+            "rewind_orchestrator_turn_v3",
+            serde_json::json!({
+                "flow_id": flow.flow_id,
+                "target_transcript_id": msgs_before[0].id,
+                "revert_files": false,
+                "action": "apply"
+            }),
+        )
+        .await
+        .expect_err("rewind=none 时 rewind_orchestrator_turn_v3 必须被 RPC 层诚实拒绝");
+    assert!(
+        rewind_err.contains("rewind=none") || rewind_err.contains("不支持原生会话回退"),
+        "unexpected rewind_err: {rewind_err}"
+    );
+    let msgs_after = state
+        .svc_list_transcripts(&flow.flow_id, Some("orchestrator"), None)
+        .unwrap();
+    assert_eq!(msgs_after.len(), 2, "回退被拒后本地 transcript 必须毫发无损");
+
+    // 4. 其余能力门控 RPC（compact / auto_compaction / side_question / followup / queue）在 stub 不支持时均应诚实拒绝
+    for (method, params) in [
+        (
+            "compact_orchestrator_session",
+            serde_json::json!({ "flow_id": flow.flow_id, "instructions": null }),
+        ),
+        (
+            "set_orchestrator_auto_compaction",
+            serde_json::json!({ "flow_id": flow.flow_id, "enabled": true }),
+        ),
+        (
+            "ask_side_question",
+            serde_json::json!({ "flow_id": flow.flow_id, "question": "简述当前进展", "history": [] }),
+        ),
+        (
+            "enqueue_native_followup",
+            serde_json::json!({ "flow_id": flow.flow_id, "message": "继续检查", "attachments": [] }),
+        ),
+        (
+            "configure_native_queue",
+            serde_json::json!({ "flow_id": flow.flow_id, "steering_mode": "one-at-a-time", "followup_mode": "all", "clear": false }),
+        ),
+    ] {
+        let err = hub
+            .call_host("local", method, params)
+            .await
+            .expect_err(&format!("stub 不支持 `{method}` 时必须诚实报错"));
+        assert!(
+            err.contains("不支持"),
+            "`{method}` 应返回能力不支持错误，实际: {err}"
+        );
+    }
+
+    // 5. 远端 stdio 线协议验证 get_flow_runtime_v3_state / get_session_turn_diffs / rewind_orchestrator_turn_v3 往返一致
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let (client_read, mut client_write) = tokio::io::split(client_io);
+
+    let srv_backend = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        serve_io(srv_backend, server_read, server_write)
+            .await
+            .unwrap();
+    });
+
+    let mut reader = BufReader::new(client_read);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(matches!(
+        decode_wire_frame(&line).unwrap().unwrap(),
+        WireMessage::Ready { .. }
+    ));
+
+    // 远端调用 rewind_orchestrator_turn_v3（应返回 ok=false 且保留错误原因）
+    let req_rewind = encode_wire_frame(&WireMessage::Request {
+        id: 301,
+        method: "rewind_orchestrator_turn_v3".into(),
+        params: serde_json::json!({
+            "flow_id": flow.flow_id,
+            "target_transcript_id": msgs_before[0].id,
+            "revert_files": false,
+            "action": "apply"
+        }),
+    })
+    .unwrap();
+    client_write.write_all(&req_rewind).await.unwrap();
+    client_write.flush().await.unwrap();
+    loop {
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        match decode_wire_frame(&line).unwrap().unwrap() {
+            WireMessage::Event { .. } => continue,
+            WireMessage::Response {
+                id: 301,
+                ok: false,
+                error: Some(err),
+                ..
+            } => {
+                assert!(
+                    err.contains("rewind=none") || err.contains("不支持原生会话回退"),
+                    "远端应诚实返回 rewind 拒绝错误，实际: {err}"
+                );
+                break;
+            }
+            other => panic!("预期远端 rewind_orchestrator_turn_v3 拒绝，实际: {other:?}"),
+        }
+    }
+
+    // 远端调用 get_flow_runtime_v3_state 验证成功返回
+    let req_state = encode_wire_frame(&WireMessage::Request {
+        id: 302,
+        method: "get_flow_runtime_v3_state".into(),
+        params: serde_json::json!({ "flow_id": flow.flow_id }),
+    })
+    .unwrap();
+    client_write.write_all(&req_state).await.unwrap();
+    client_write.flush().await.unwrap();
+    loop {
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        match decode_wire_frame(&line).unwrap().unwrap() {
+            WireMessage::Event { .. } => continue,
+            WireMessage::Response {
+                id: 302,
+                ok: true,
+                result: Some(val),
+                ..
+            } => {
+                assert_eq!(val["active_runtime_id"], "stub");
+                assert_eq!(val["has_native_session"], true);
+                break;
+            }
+            other => panic!("预期远端 get_flow_runtime_v3_state 成功，实际: {other:?}"),
+        }
+    }
+
+    let req_shutdown = encode_wire_frame(&WireMessage::Request {
+        id: 303,
         method: "shutdown".into(),
         params: serde_json::json!({}),
     })

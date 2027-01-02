@@ -14,7 +14,7 @@
 | 顺序 | 功能域文件 | 覆盖范围 |
 | --- | --- | --- |
 | 1 | [control-tower-and-shell.md](control-tower-and-shell.md) | 窗口外壳（Desk + Below-Titlebar Sheet）、全局侧栏、命令面板、运行态势总览 |
-| 2 | [flow-session-and-streaming.md](flow-session-and-streaming.md) | 项目会话双 Sheet 工作台、流式对话、乐观消息、队列与右侧内容浏览器 |
+| 2 | [flow-session-and-streaming.md](flow-session-and-streaming.md) | 项目会话双 Sheet 工作台、流式对话、多运行时 v3 原生控件（上下文压缩、回退/分叉、`/btw`、Turn Diff）、持久化队列与右侧内容浏览器 |
 | 3 | [workflow-studio-canvas.md](workflow-studio-canvas.md) | 编排工坊递归画布、平滑连线与端头、撤销/重做/导出、悬浮 Copilot 气泡 |
 | 4 | [approvals-and-gerrit.md](approvals-and-gerrit.md) | 决策收件箱、极简提问卡片、权限/PlanGate 审批、Gerrit 原文内联批注 |
 | 5 | [worktree-and-ops.md](worktree-and-ops.md) | Worktree 新建选择器/侧栏微标/移除弹窗、运维与度量图表、用量统计 |

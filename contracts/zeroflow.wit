@@ -1,8 +1,8 @@
 /// ZeroFlow 核心插件契约集（基于 ZeroPluginFW WIT 规范）。
-package zeroflow:runtime@3.1.0;
+package zeroflow:runtime@3.2.0;
 
 interface types {
-  /// 运行时底层会话传输协议形态。
+  /// 运行时底层会话传输协议形态（3.2.0 新增 loopback-http）。
   enum transport-mode {
     /// 原生流式控制协议（如 Claude Code stream-json）。
     native-stream,
@@ -12,6 +12,54 @@ interface types {
     acp,
     /// 单轮非交互 CLI 子进程回退模式（OpenCode / Cursor 旧版）。
     one-shot-cli,
+    /// 插件进程私有的本地环回 HTTP/SSE 传输（仅允许绑定 127.0.0.1:0，严禁监听外部网卡；zf daemon 本体仍零端口）。
+    loopback-http,
+  }
+
+  /// 运行时原生回滚能力分级（严禁虚标文件回滚）。
+  enum rewind-support {
+    /// 底层不支持原生会话回滚（UI 彻底隐藏回退按钮）。
+    none,
+    /// 仅支持原生对话历史回滚，不恢复磁盘文件（如 Codex thread/revert、Pi navigate_tree、Agy fork-point）。
+    history-only,
+    /// 原生同时支持会话历史与工作区文件回滚（如 Claude rewind_files、3B OpenCode revert/stage、3B CodeBuddy session/rewind）。
+    history-and-files,
+  }
+
+  /// 原生 /btw 支线问答路由模式。
+  enum side-question-mode {
+    /// 不支持（UI 隐藏 /btw）。
+    none,
+    /// 底层具备独立原生支线问答协议（如 Claude side_question）。
+    native,
+    /// 复用底层原生 fork 发起临时只读无工具会话（如 Codex ephemeral thread/fork 及其他支持 fork 的运行时）。
+    ephemeral-fork,
+  }
+
+  /// 原生两阶段/一步回滚动作。
+  enum rewind-action {
+    /// 一步执行回滚。
+    apply,
+    /// 两阶段回滚：暂存回滚（预留给 3B OpenCode POST /revert/stage）。
+    stage,
+    /// 两阶段回滚：取消暂存并恢复文件（预留给 3B OpenCode DELETE /revert）。
+    unrevert,
+    /// 两阶段回滚：正式提交已暂存回滚（预留给 3B OpenCode POST /revert/commit）。
+    commit,
+  }
+
+  /// 运行时原生队列投放策略（对齐 Pi set_steering_mode / set_follow_up_mode）。
+  enum queue-delivery-mode {
+    one-at-a-time,
+    all,
+  }
+
+  /// 压缩生命周期阶段。
+  enum compaction-phase {
+    started,
+    delta,
+    completed,
+    failed,
   }
 
   /// 运行时加载 Skill 的原生投放方式。
@@ -129,6 +177,13 @@ interface types {
     /// false：会话状态内已持久化系统指令，恢复态仅下发增量提醒。
     instructions-each-start: bool,
     hooks: hook-capabilities,
+    rewind: rewind-support,
+    supports-staged-rewind: bool,
+    side-question: side-question-mode,
+    supports-turn-diff: bool,
+    supports-auto-compaction-toggle: bool,
+    supports-native-followup-queue: bool,
+    supports-queue-mode: bool,
   }
 
   /// 运行时认证状态三态枚举，区分已认证、未认证与无法探测的未知态。
@@ -456,6 +511,99 @@ interface types {
     pending-permission-count: u32,
   }
 
+  /// 各运行时真实原生回滚/分叉锚点。
+  record checkpoint-ref {
+    /// 锚点主键（Claude user-message-id / Codex turnId / Pi entryId / Agy messageId / 3B OpenCode messageID）。
+    checkpoint-id: string,
+    /// 所属轮次 ID。
+    turn-id: string,
+    /// 可选厂商用户消息 ID（Claude rewind_files / resume-session-at 所需）。
+    user-message-id: option<string>,
+    /// 可选消息指纹（Agy _meta.jetbrains.air.fork 所需）。
+    fingerprint: option<string>,
+    /// 可选同指纹出现序号（Agy _meta.jetbrains.air.fork 所需）。
+    occurrence: option<u32>,
+    /// 该锚点是否关联原生文件快照。
+    includes-files: bool,
+  }
+
+  record fork-request {
+    /// 可选指定分叉锚点；为空则从当前会话最新状态分叉。
+    at-checkpoint: option<checkpoint-ref>,
+    /// 是否为只读临时分叉（供 /btw 支线问答使用，如 Codex ephemeral: true）。
+    ephemeral: bool,
+    /// 可选分叉后覆写模型 ID。
+    model-override: option<string>,
+  }
+
+  record fork-result {
+    /// 新分叉出的厂商原生会话 ID。
+    session-id: string,
+    /// 本次分叉是否为临时会话。
+    ephemeral: bool,
+  }
+
+  record rewind-request {
+    action: rewind-action,
+    /// apply / stage 时必填；unrevert / commit 时为空。
+    checkpoint: option<checkpoint-ref>,
+    /// 是否同时回滚磁盘文件；仅 rewind == history-and-files 时允许为 true，否则插件必须返回 Err。
+    revert-files: bool,
+  }
+
+  record rewind-result {
+    /// 若回滚产生了新厂商会话 ID（如基于 fork-point 的回退），在此返回供宿主更新 binding。
+    new-session-id: option<string>,
+    /// 本次是否真实回滚了磁盘文件。
+    files-reverted: bool,
+    /// 当前是否处于两阶段已暂存状态。
+    staged: bool,
+    /// 若运行时上报了受影响文件列表，在此透传。
+    reverted-files: list<string>,
+    summary: option<string>,
+  }
+
+  record side-question-turn {
+    role: string,
+    content: string,
+  }
+
+  record side-question-request {
+    question: string,
+    history: list<side-question-turn>,
+  }
+
+  record side-question-result {
+    answer: string,
+    model-id: option<string>,
+  }
+
+  record file-diff-entry {
+    path: string,
+    old-path: option<string>,
+    /// "added" | "modified" | "deleted" | "renamed"
+    status: string,
+    unified-diff: string,
+    additions: u32,
+    deletions: u32,
+  }
+
+  record turn-diff-event {
+    turn-id: string,
+    unified-diff: option<string>,
+    files: list<file-diff-entry>,
+    /// true 表示累计会话级 diff，false 表示单轮增量 diff。
+    is-cumulative: bool,
+  }
+
+  record compaction-status-event {
+    phase: compaction-phase,
+    summary: option<string>,
+    error: option<string>,
+    pre-tokens: option<u64>,
+    post-tokens: option<u64>,
+  }
+
   /// 开放变体（ZPF ADR-015）：未来新增遥测事件仅升 minor。
   /// @open
   variant agent-event {
@@ -473,6 +621,9 @@ interface types {
     subagent-finished(subagent-finished-event),
     usage(token-usage),
     context-usage(context-usage-snapshot),
+    checkpoint-recorded(checkpoint-ref),
+    turn-diff(turn-diff-event),
+    compaction-status(compaction-status-event),
     options-updated(list<option-descriptor>),
     permission-modes-updated(list<permission-mode-descriptor>),
     commands-updated(list<slash-command-descriptor>),
@@ -489,7 +640,8 @@ interface adapter {
   use types.{
     runtime-info, session-open-spec, turn-request, option-patch, option-update-outcome,
     permission-reply, session-health, agent-event, env-pair, attachment-item,
-    slash-command-descriptor,
+    slash-command-descriptor, fork-request, fork-result, rewind-request, rewind-result,
+    queue-delivery-mode, side-question-request, side-question-result, turn-diff-event,
   };
 
   /// @idempotent
@@ -523,6 +675,20 @@ interface adapter {
     compact: func(instructions: option<string>) -> result<_, string>;
     /// @timeout(15s)
     stop-subagent: func(subagent-id: string) -> result<_, string>;
+    /// @timeout(30s)
+    fork: func(req: fork-request) -> result<fork-result, string>;
+    /// @timeout(30s)
+    rewind: func(req: rewind-request) -> result<rewind-result, string>;
+    /// @timeout(15s)
+    enqueue-followup: func(message: string, attachments: list<attachment-item>) -> result<_, string>;
+    /// @timeout(15s)
+    configure-queue: func(steering-mode: option<queue-delivery-mode>, followup-mode: option<queue-delivery-mode>, clear: bool) -> result<_, string>;
+    /// @timeout(15s)
+    set-auto-compaction: func(enabled: bool) -> result<_, string>;
+    /// @timeout(60s)
+    ask-side-question: func(req: side-question-request) -> result<side-question-result, string>;
+    /// @timeout(15s)
+    get-session-diff: func() -> result<option<turn-diff-event>, string>;
     /// @timeout(5s)
     health-check: func() -> session-health;
     /// @timeout(10s)

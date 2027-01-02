@@ -276,6 +276,47 @@ mod tests {
         async fn stop_subagent(&self, _s: String) -> zpf_sdk::Result<WitResult<(), String>> {
             Ok(WitResult::Ok(()))
         }
+        async fn fork(
+            &self,
+            _req: zf_contracts::zeroflow_runtime::types::ForkRequest,
+        ) -> zpf_sdk::Result<WitResult<zf_contracts::zeroflow_runtime::types::ForkResult, String>> {
+            Ok(WitResult::Err("DummySession 不支持原生分叉".into()))
+        }
+        async fn rewind(
+            &self,
+            _req: zf_contracts::zeroflow_runtime::types::RewindRequest,
+        ) -> zpf_sdk::Result<WitResult<zf_contracts::zeroflow_runtime::types::RewindResult, String>> {
+            Ok(WitResult::Err("DummySession 不支持原生回退".into()))
+        }
+        async fn enqueue_followup(
+            &self,
+            _m: String,
+            _a: Vec<AttachmentItem>,
+        ) -> zpf_sdk::Result<WitResult<(), String>> {
+            Ok(WitResult::Err("DummySession 不支持原生跟进队列".into()))
+        }
+        async fn configure_queue(
+            &self,
+            _sm: Option<zf_contracts::zeroflow_runtime::types::QueueDeliveryMode>,
+            _fm: Option<zf_contracts::zeroflow_runtime::types::QueueDeliveryMode>,
+            _c: bool,
+        ) -> zpf_sdk::Result<WitResult<(), String>> {
+            Ok(WitResult::Err("DummySession 不支持队列配置".into()))
+        }
+        async fn set_auto_compaction(&self, _e: bool) -> zpf_sdk::Result<WitResult<(), String>> {
+            Ok(WitResult::Err("DummySession 不支持自动压缩开关".into()))
+        }
+        async fn ask_side_question(
+            &self,
+            _req: zf_contracts::zeroflow_runtime::types::SideQuestionRequest,
+        ) -> zpf_sdk::Result<WitResult<zf_contracts::zeroflow_runtime::types::SideQuestionResult, String>> {
+            Ok(WitResult::Err("DummySession 不支持支线问答".into()))
+        }
+        async fn get_session_diff(
+            &self,
+        ) -> zpf_sdk::Result<WitResult<Option<zf_contracts::zeroflow_runtime::types::TurnDiffEvent>, String>> {
+            Ok(WitResult::Err("DummySession 不支持会话 Diff".into()))
+        }
         async fn health_check(&self) -> zpf_sdk::Result<SessionHealth> {
             Ok(SessionHealth {
                 alive: true,

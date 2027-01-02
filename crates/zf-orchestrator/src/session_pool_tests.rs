@@ -221,6 +221,54 @@ impl AgentSessionResource for MockWarmSession {
         Ok(WitResult::Ok(()))
     }
 
+    async fn fork(
+        &self,
+        _req: zf_contracts::zeroflow_runtime::types::ForkRequest,
+    ) -> zpf_sdk::Result<WitResult<zf_contracts::zeroflow_runtime::types::ForkResult, String>> {
+        Ok(WitResult::Err("MockWarmSession 当前不支持原生分叉".into()))
+    }
+
+    async fn rewind(
+        &self,
+        _req: zf_contracts::zeroflow_runtime::types::RewindRequest,
+    ) -> zpf_sdk::Result<WitResult<zf_contracts::zeroflow_runtime::types::RewindResult, String>> {
+        Ok(WitResult::Err("MockWarmSession 当前不支持原生回退".into()))
+    }
+
+    async fn enqueue_followup(
+        &self,
+        _message: String,
+        _attachments: Vec<AttachmentItem>,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err("MockWarmSession 当前不支持原生跟进队列".into()))
+    }
+
+    async fn configure_queue(
+        &self,
+        _steering_mode: Option<zf_contracts::zeroflow_runtime::types::QueueDeliveryMode>,
+        _followup_mode: Option<zf_contracts::zeroflow_runtime::types::QueueDeliveryMode>,
+        _clear: bool,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err("MockWarmSession 当前不支持队列策略配置".into()))
+    }
+
+    async fn set_auto_compaction(&self, _enabled: bool) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err("MockWarmSession 当前不支持自动压缩开关".into()))
+    }
+
+    async fn ask_side_question(
+        &self,
+        _req: zf_contracts::zeroflow_runtime::types::SideQuestionRequest,
+    ) -> zpf_sdk::Result<WitResult<zf_contracts::zeroflow_runtime::types::SideQuestionResult, String>> {
+        Ok(WitResult::Err("MockWarmSession 当前不支持支线问答".into()))
+    }
+
+    async fn get_session_diff(
+        &self,
+    ) -> zpf_sdk::Result<WitResult<Option<zf_contracts::zeroflow_runtime::types::TurnDiffEvent>, String>> {
+        Ok(WitResult::Err("MockWarmSession 当前不支持会话 Diff".into()))
+    }
+
     async fn health_check(&self) -> zpf_sdk::Result<SessionHealth> {
         let gate = self.ctrl.health_gate.lock().unwrap().take();
         if let Some(mut g) = gate {

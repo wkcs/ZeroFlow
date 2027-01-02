@@ -528,17 +528,21 @@ pub async fn dispatch_rpc(
         "fork_orchestrator_turn" => {
             #[derive(Deserialize)]
             struct P {
+                #[serde(default)]
                 workspace_id: String,
                 flow_id: String,
                 transcript_item_id: i64,
+                #[serde(default)]
+                new_title: Option<String>,
             }
             let p: P = parse_params(params)?;
             to_json(
                 backend
-                    .svc_fork_orchestrator_turn(
+                    .svc_fork_orchestrator_turn_with_title(
                         &p.workspace_id,
                         &p.flow_id,
                         p.transcript_item_id,
+                        p.new_title,
                     )
                     .await?,
             )

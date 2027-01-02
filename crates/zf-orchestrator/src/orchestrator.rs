@@ -733,7 +733,7 @@ impl ActiveFlowRuns {
         }
     }
 
-    fn is_busy(&self, flow_id: &str) -> bool {
+    pub(crate) fn is_busy(&self, flow_id: &str) -> bool {
         let guard = self.inner.lock().unwrap();
         guard.flows.get(flow_id).is_some_and(|s| {
             s.orchestrator
@@ -1211,7 +1211,7 @@ pub struct OrchestratorService {
     pub(crate) engine: WorkflowEngine,
     pub(crate) zpf_host: Arc<ZeroFlowZpfHost>,
     pub(crate) signer: RunTokenSigner,
-    socket_endpoint: String,
+    pub(crate) socket_endpoint: String,
     pub(crate) workspace_id: String,
     pub(crate) flow_updated_cb: Option<FlowUpdatedCallback>,
     pub(crate) approval_updated_cb: Option<ApprovalUpdatedCallback>,
@@ -1823,7 +1823,7 @@ impl OrchestratorService {
     }
 
     /// 基于已有 `FlowRecord` 解析当前有效工作目录，避免重复查库。
-    fn resolve_flow_workdir_from_record(workspace_root: &Path, flow: &FlowRecord) -> PathBuf {
+    pub(crate) fn resolve_flow_workdir_from_record(workspace_root: &Path, flow: &FlowRecord) -> PathBuf {
         let Some(raw_wt) = flow
             .worktree_path
             .as_deref()
@@ -2095,7 +2095,7 @@ impl OrchestratorService {
         drop(removed);
     }
 
-    fn session_turn_lock(&self, run_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn session_turn_lock(&self, run_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self.session_locks.lock().unwrap();
         guard
             .entry(run_id.to_string())
@@ -2978,6 +2978,7 @@ impl OrchestratorService {
             &meta,
         );
         let _ = store.upsert_session_runtime_binding(&updated);
+        self.flush_pending_turn_v3_state(flow_id, scope_key, target_runtime, turn_end_transcript_id);
     }
 
     /// 作废指定作用域与运行时的原生会话句柄，并同步清理历史旧列。
@@ -3315,7 +3316,7 @@ impl OrchestratorService {
     }
 
     /// 解析普通对话所用运行时：显式覆写优先（必须已注册且启用），否则回退到首个已启用且适配器可用的运行时。
-    fn resolve_plain_chat_runtime(
+    pub(crate) fn resolve_plain_chat_runtime(
         &self,
         runtime_override: Option<&str>,
     ) -> Result<RuntimeConfigRecord, OrchestratorError> {
@@ -3426,6 +3427,12 @@ impl OrchestratorService {
             && trimmed_msg.split_whitespace().count() == 1
         {
             return self.clear_orchestrator_session(flow_id).await;
+        }
+        if is_compact_slash_command(trimmed_msg) {
+            return Err(OrchestratorError::Runtime(
+                "`/compact` 已改为走原生上下文压缩接口，请调用 `compact_orchestrator_session` 执行压缩"
+                    .into(),
+            ));
         }
 
         let flow = store.get_flow(flow_id)?;
@@ -3842,6 +3849,7 @@ impl OrchestratorService {
                     flow_id,
                     &rt_id,
                     model.as_deref(),
+                    human_rec.id,
                     &token_id,
                     stage_dir.clone(),
                     Arc::clone(&plain_resources),
@@ -4093,6 +4101,7 @@ impl OrchestratorService {
         flow_id: &str,
         runtime_id: &str,
         model_id: Option<&str>,
+        human_transcript_id: i64,
         token_id: &str,
         stage_dir: PathBuf,
         resource_guard: Arc<dyn Send + Sync>,
@@ -4226,7 +4235,8 @@ impl OrchestratorService {
             None,
             on_delta.clone(),
         )
-        .with_runtime_id(runtime_id);
+        .with_runtime_id(runtime_id)
+        .with_turn_context(&turn_guard.turn_id, Some(human_transcript_id));
         let sub_ctx = SubagentEventContext {
             flow_id,
             channel: "orchestrator",
@@ -4433,65 +4443,21 @@ impl OrchestratorService {
         }
     }
 
-    /// 退回到指定编排消息轮次：先级联中止活动会话，再删除该消息及之后所有编排对话，并清空 `orchestrator_session_id`。
+    /// 退回到指定编排消息轮次：统一委托至能力强校验的原生回退实现（`rewind=none` 直接报错，绝不假删除）。
     pub async fn revert_orchestrator_turn(
         &self,
         flow_id: &str,
         transcript_item_id: i64,
     ) -> Result<usize, OrchestratorError> {
-        let _ = self.interrupt_flow(flow_id).await?;
-        let store = self.engine.store();
-        let target = store.get_transcript_item(transcript_item_id)?;
-        if target.flow_id != flow_id || target.channel != "orchestrator" {
-            return Err(OrchestratorError::Runtime(format!(
-                "目标对话记录 `{transcript_item_id}` 不属于工作流 `{flow_id}` 的编排会话"
-            )));
-        }
-        // 紧邻回退目标之前的连续运行时切换分割线属于被回退的回合，应随之一并移除，避免留下无主分割线
-        let all_items = store.list_transcript_items(flow_id, Some("orchestrator"), None)?;
-        let delete_from_id = all_items
-            .iter()
-            .filter(|item| item.id < transcript_item_id)
-            .rev()
-            .take_while(|item| is_runtime_switch_item(item))
-            .last()
-            .map(|item| item.id)
-            .unwrap_or(transcript_item_id);
-        // 删除前收集被回退区间内真正触碰过的运行时，仅精准作废受污染句柄，保留更早干净的其他运行时句柄
-        let tainted_runtimes: std::collections::HashSet<String> = all_items
-            .iter()
-            .filter(|item| {
-                item.id >= delete_from_id
-                    && !is_runtime_switch_item(item)
-                    && !is_session_boundary_item(item)
-            })
-            .filter_map(|item| {
-                item.runtime_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-            })
-            .collect();
-        let deleted =
-            store.delete_transcript_items_from(flow_id, "orchestrator", delete_from_id)?;
-        let retained_active_sid = sync_orchestrator_binding_active_runtime_from_transcript(
-            store,
-            flow_id,
-            delete_from_id,
-            &tainted_runtimes,
-        )?;
-        store.update_flow_orchestrator_session(flow_id, retained_active_sid.as_deref())?;
-        if let Ok(Some(existing)) = store.latest_agent_session_for_node(flow_id, "_orchestrator") {
-            let _ = store.clear_agent_session_vendor_id(&existing.run_id);
-        }
-        remove_scope_handoff_snapshot(flow_id, "_orchestrator");
-        let _ = self
-            .warm_pool
-            .close_scope_runtimes(flow_id, "_orchestrator", &tainted_runtimes)
-            .await;
-        self.notify_flow_updated(flow_id);
-        Ok(deleted)
+        let out = self
+            .rewind_orchestrator_turn_v3(
+                flow_id,
+                transcript_item_id,
+                false,
+                zf_contracts::zeroflow_runtime::types::RewindAction::Apply,
+            )
+            .await?;
+        Ok(out.deleted_transcript_count)
     }
 
     /// 清空当前工作流的编排器运行时会话指针（实现真实 `/clear`），同时在消息时间线写入「新会话」分割标记。
@@ -4700,6 +4666,12 @@ impl OrchestratorService {
         {
             return self.clear_orchestrator_session(flow_id).await;
         }
+        if is_compact_slash_command(trimmed_msg) {
+            return Err(OrchestratorError::Runtime(
+                "`/compact` 已改为走原生上下文压缩接口，请调用 `compact_orchestrator_session` 执行压缩"
+                    .into(),
+            ));
+        }
 
         // 人类发送首条对话指令时正式激活处于 Pending 的工作流与开始节点；
         // 若工作流此前被主动暂停（Paused），发起非只读指令时自动恢复为 Running
@@ -4742,7 +4714,6 @@ impl OrchestratorService {
         let is_local_slash_cmd =
             is_recover_cmd || is_rework_cmd || is_dispatch_cmd || is_status_cmd;
         let is_provider_cmd = is_provider_slash_command(trimmed_msg, !stored_atts.is_empty());
-        let is_compact_cmd = is_compact_slash_command(trimmed_msg);
 
         // 必须在追加 human_rec 之前完成启动决策与分割线写入，保证 latest_prior_transcript_id 不含本轮消息，
         // 且时间线严格为「runtime_switch 分割线 -> human_rec -> assistant_rec」。
@@ -4760,8 +4731,8 @@ impl OrchestratorService {
                 flow.orchestrator_session_id.as_deref(),
                 HandoffReason::ManualSwitch,
                 state_header.as_deref(),
-                !is_provider_cmd && !is_compact_cmd,
-                if !is_provider_cmd && !is_compact_cmd {
+                !is_provider_cmd,
+                if !is_provider_cmd {
                     ScopeHandoffMode::Orchestrator
                 } else {
                     ScopeHandoffMode::None
@@ -5005,11 +4976,7 @@ impl OrchestratorService {
                 .await;
                 self.notify_flow_updated(flow_id);
             }
-            let is_native_resume =
-                matches!(launch.decision, SessionLaunchDecision::NativeResume { .. });
-            if is_compact_cmd && !is_native_resume {
-                "当前编排会话在该运行时下尚未建立原生历史上下文，无法执行 `/compact`。请先发送普通对话后再压缩。".into()
-            } else {
+            {
                 let turn_lock = self.session_turn_lock(&orch_sess.run_id);
                 let _turn_guard = turn_lock.lock_owned().await;
                 if self.engine.resume_flow_if_paused(flow_id).unwrap_or(false) {
@@ -5262,7 +5229,7 @@ impl OrchestratorService {
         Ok(assistant_rec)
     }
 
-    fn persist_chat_attachments(
+    pub(crate) fn persist_chat_attachments(
         &self,
         flow_id: &str,
         attachments: &[ChatAttachmentInput],
@@ -9774,7 +9741,7 @@ impl OrchestratorService {
         Ok(eff)
     }
 
-    fn resolve_orchestrator_effective_config(
+    pub(crate) fn resolve_orchestrator_effective_config(
         &self,
         flow_id: &str,
         wf: &WorkflowSpec,
@@ -9887,7 +9854,7 @@ impl OrchestratorService {
         Ok(eff)
     }
 
-    fn is_registered_runtime(&self, rt: &str) -> bool {
+    pub(crate) fn is_registered_runtime(&self, rt: &str) -> bool {
         let trimmed = rt.trim();
         !trimmed.is_empty() && self.zpf_host.runtime_adapter(trimmed).is_ok()
     }
@@ -10190,15 +10157,7 @@ impl OrchestratorService {
                     target.agent_run_id,
                 );
 
-                // 2. `/compact` 依赖原生会话，失效后不降级重试，直接返回明确提示
-                if is_compact_slash_command(target.prompt.trim()) {
-                    return Err(OrchestratorError::Runtime(format!(
-                        "运行时 `{}` 的原生会话句柄已失效，无法执行 `/compact`（已自动清理失效句柄，请发送普通对话重建上下文）：{}",
-                        target.eff.runtime, attempt_err.err
-                    )));
-                }
-
-                // 3. 记录 dev_trace `session_handoff` Span 与 capability_degraded 事件
+                // 2. 记录 dev_trace `session_handoff` Span 与 capability_degraded 事件
                 let now_iso = Utc::now().to_rfc3339();
                 let _ = self
                     .engine
@@ -11107,7 +11066,8 @@ impl OrchestratorService {
             bridge_workflow_lock,
             on_delta.clone(),
         )
-        .with_runtime_id(&target.eff.runtime);
+        .with_runtime_id(&target.eff.runtime)
+        .with_turn_context(&turn_guard.turn_id, target.trace_transcript_id);
         let sub_ctx = SubagentEventContext {
             flow_id: target.flow_id,
             channel: target.channel,
@@ -12630,9 +12590,9 @@ fn load_agent_layer(
     (Some(layer), None)
 }
 
-struct TokenRevokeGuard {
-    signer: RunTokenSigner,
-    token_id: String,
+pub(crate) struct TokenRevokeGuard {
+    pub(crate) signer: RunTokenSigner,
+    pub(crate) token_id: String,
 }
 
 impl Drop for TokenRevokeGuard {
@@ -13130,7 +13090,7 @@ fn compose_plain_chat_prompt(prompt_text: &str, handoff: Option<&str>) -> String
 }
 
 /// 组装普通对话模式的轻量系统提示词：保持普通开发自由度，仅收口人机交互与 `zf` 工具规范（`zf-chat`）。
-fn build_plain_chat_system_prompt(
+pub(crate) fn build_plain_chat_system_prompt(
     supports_mcp: bool,
     skill_delivery: zf_contracts::zeroflow_runtime::types::SkillDeliveryMode,
     chat_skill_md_path: Option<&str>,
@@ -13161,7 +13121,7 @@ fn build_plain_chat_system_prompt(
 /// 在回退消息后，依据最新 `session_boundary` 之后残留的最后一条有效对话记录同步活跃运行时与模型，
 /// 并仅精准作废被删区间触碰过或水位落在回退点及之后的受污染句柄。
 /// 若残留活跃运行时仍保留了干净原生句柄，返回其 `vendor_session_id`。
-fn sync_orchestrator_binding_active_runtime_from_transcript(
+pub(crate) fn sync_orchestrator_binding_active_runtime_from_transcript(
     store: &Store,
     flow_id: &str,
     delete_from_id: i64,
@@ -13512,7 +13472,7 @@ pub fn is_provider_slash_command(trimmed_msg: &str, has_attachments: bool) -> bo
     }
     !matches!(
         lower.as_str(),
-        "/status" | "/recover" | "/dispatch" | "/rework" | "/clear" | "/model" | "/diff"
+        "/status" | "/recover" | "/dispatch" | "/rework" | "/clear" | "/compact" | "/model" | "/diff"
     )
 }
 
@@ -13539,7 +13499,7 @@ mod slash_command_tests {
 
     #[test]
     fn classifies_provider_slash_commands_and_excludes_paths_and_builtins() {
-        assert!(is_provider_slash_command("/compact", false));
+        assert!(!is_provider_slash_command("/compact", false));
         assert!(is_provider_slash_command("/review focus on tests", false));
         assert!(is_provider_slash_command("/code-review", false));
         assert!(!is_provider_slash_command("/src/main.rs", false));

@@ -33,7 +33,14 @@ import {
   Undo2,
   Wrench,
 } from "lucide-react";
+import { useI18n } from "../../i18n";
 import { formatShortcut, matchesShortcut } from "../../platform";
+import {
+  isElementNearBottom,
+  selectThinkingRenderMode,
+  STREAM_THINKING_THROTTLE_MS,
+  useThrottledValue,
+} from "../../utils/thinkingRender";
 import {
   LOCAL_HOST_ID,
   type HostId,
@@ -56,6 +63,11 @@ import {
 } from "./SubagentRunGroup";
 import { ToolDetailView } from "./ToolDetailView";
 import { DispatchPromptCardBody, PromptTracePanel } from "./PromptTracePanel";
+import {
+  findAdjacentDialogTurns,
+  findLatestSessionBoundaryIndex,
+  resolveTimelineTurnActions,
+} from "./runtimeV3Capabilities";
 import {
   buildChronologicalSegments,
   buildTimelineTurns,
@@ -317,9 +329,13 @@ interface Props {
     transcriptItemId: number,
     newText: string,
     attachments: ChatAttachment[]
-  ) => Promise<void> | void;
+  ) => Promise<boolean | void> | boolean | void;
   onForkTurn?: (transcriptItemId: number) => Promise<void> | void;
   onUndoAssistantTurn?: (payload: UndoAssistantPayload) => Promise<void> | void;
+  /** Phase 3A：原生检查点映射（传入后对每轮回退/编辑/分叉做逐条锚点门控） */
+  checkpointByTranscriptId?: Record<string, string> | null;
+  /** Phase 3A：当前会话是否已建立原生厂商会话 */
+  hasNativeSession?: boolean;
   onMessageLinkCopied?: (link: string) => void;
 }
 
@@ -404,9 +420,14 @@ function ThinkingTimelineRow({
   content: string;
   isActiveStreaming?: boolean;
 }) {
+  const { t } = useI18n();
   const onBeforeToggle = useContext(TimelineDisclosureContext);
   const [expanded, setExpanded] = useState(isActiveStreaming);
+  const [unbounded, setUnbounded] = useState(false);
+  const [isOverflowing, setIsOverflowing] = useState(false);
   const userToggledRef = useRef(false);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const nearBottomRef = useRef(true);
 
   useEffect(() => {
     if (!userToggledRef.current) {
@@ -414,8 +435,46 @@ function ThinkingTimelineRow({
     }
   }, [isActiveStreaming]);
 
-  const preview = useMemo(() => extractThinkingPreview(content), [content]);
-  const normalizedMd = useMemo(() => normalizeThinkingMarkdown(content), [content]);
+  const throttledContent = useThrottledValue(
+    content,
+    STREAM_THINKING_THROTTLE_MS,
+    isActiveStreaming
+  );
+  const effectiveContent = isActiveStreaming ? throttledContent : content;
+  const renderPlan = useMemo(
+    () => selectThinkingRenderMode(effectiveContent, isActiveStreaming, unbounded),
+    [effectiveContent, isActiveStreaming, unbounded]
+  );
+
+  // 展开态与流式态不展示单行摘要，跳过正则扫描；收起态仅截取前 512 字符保证 O(1) 渲染成本
+  const preview = useMemo(
+    () => (expanded || isActiveStreaming ? "" : extractThinkingPreview(effectiveContent.slice(0, 512))),
+    [expanded, isActiveStreaming, effectiveContent]
+  );
+  const normalizedMd = useMemo(
+    () =>
+      renderPlan.mode === "plain-tail" ? "" : normalizeThinkingMarkdown(renderPlan.displayText),
+    [renderPlan.mode, renderPlan.displayText]
+  );
+
+  useEffect(() => {
+    if (!expanded) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    if (!unbounded) {
+      setIsOverflowing(el.scrollHeight > el.clientHeight + 2);
+      if (isActiveStreaming && nearBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+      }
+    }
+  }, [expanded, isActiveStreaming, renderPlan.displayText, unbounded]);
+
+  const hasRenderableBody =
+    renderPlan.mode === "plain-tail"
+      ? Boolean(renderPlan.displayText.trim())
+      : Boolean(normalizedMd);
+  const showExpandToggle =
+    !isActiveStreaming && (unbounded || isOverflowing || renderPlan.mode === "markdown-truncated");
 
   return (
     <div className="zf-tl-entry">
@@ -425,7 +484,13 @@ function ThinkingTimelineRow({
         onClick={(e) => {
           onBeforeToggle?.(e.currentTarget);
           userToggledRef.current = true;
-          setExpanded((prev) => !prev);
+          setExpanded((prev) => {
+            const next = !prev;
+            if (next && isActiveStreaming) {
+              nearBottomRef.current = true;
+            }
+            return next;
+          });
         }}
       >
         <span className="zf-tl-entry-icon">
@@ -447,9 +512,47 @@ function ThinkingTimelineRow({
         </span>
       </button>
 
-      {expanded && normalizedMd && (
-        <div className="zf-tl-thinking-expanded">
-          <MarkdownContent content={normalizedMd} compact />
+      {expanded && hasRenderableBody && (
+        <div className="zf-tl-thinking-wrap">
+          {renderPlan.mode === "plain-tail" && (
+            <div className="zf-tl-thinking-tail-note" role="status">
+              {t("runtimeV3.thinking.streamingTailNotice")}
+            </div>
+          )}
+          <div
+            ref={scrollRef}
+            className={`zf-tl-thinking-expanded ${unbounded ? "is-unbounded" : ""}`.trim()}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              nearBottomRef.current = isElementNearBottom(
+                el.scrollTop,
+                el.clientHeight,
+                el.scrollHeight
+              );
+            }}
+          >
+            {renderPlan.mode === "plain-tail" ? (
+              <div className="zf-tl-thinking-plain">{renderPlan.displayText}</div>
+            ) : (
+              <MarkdownContent content={normalizedMd} compact />
+            )}
+          </div>
+          {showExpandToggle && (
+            <div className="zf-tl-thinking-footer">
+              <button
+                type="button"
+                className="zf-tl-thinking-toggle-btn"
+                onClick={(e) => {
+                  onBeforeToggle?.(e.currentTarget);
+                  setUnbounded((prev) => !prev);
+                }}
+              >
+                {unbounded
+                  ? t("runtimeV3.thinking.collapse")
+                  : t("runtimeV3.thinking.expandFull")}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -559,7 +662,11 @@ function HumanMessageCard({
   workspaceId?: string;
   flowId?: string;
   highlighted?: boolean;
-  onEdit?: (id: number, newText: string, attachments: ChatAttachment[]) => Promise<void> | void;
+  onEdit?: (
+    id: number,
+    newText: string,
+    attachments: ChatAttachment[]
+  ) => Promise<boolean | void> | boolean | void;
   onCopyLink?: (turnId: number) => void;
   onPreviewAttachment?: (att: ChatAttachment) => void;
 }) {
@@ -614,8 +721,11 @@ function HumanMessageCard({
     if (!onEdit) return;
     setSavingEdit(true);
     try {
-      await onEdit(turn.id, trimmed, turn.attachments);
-      setEditing(false);
+      const confirmed = await onEdit(turn.id, trimmed, turn.attachments);
+      // 仅在确认回退生效（或旧签名无返回值）时收起行内编辑器；取消确认时保留草稿
+      if (confirmed !== false) {
+        setEditing(false);
+      }
     } finally {
       setSavingEdit(false);
     }
@@ -716,7 +826,7 @@ function HumanMessageCard({
                 aria-label="编辑并重新发送"
                 onClick={handleStartEdit}
               >
-                <Pencil size={13} />
+                <Pencil size={13} strokeWidth={1.5} />
               </button>
             )}
             <button
@@ -1177,7 +1287,11 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
               disabled={forking}
               onClick={() => void handleFork()}
             >
-              {forking ? <Loader2 size={13} className="zf-spin-icon" /> : <GitFork size={13} />}
+              {forking ? (
+                <Loader2 size={13} strokeWidth={1.5} className="zf-spin-icon" />
+              ) : (
+                <GitFork size={13} strokeWidth={1.5} />
+              )}
             </button>
           )}
           {!readOnly && turn.id > 0 && onUndo && (
@@ -1193,7 +1307,11 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
               disabled={undoing}
               onClick={() => void handleUndo()}
             >
-              {undoing ? <Loader2 size={13} className="zf-spin-icon" /> : <Undo2 size={13} />}
+              {undoing ? (
+                <Loader2 size={13} strokeWidth={1.5} className="zf-spin-icon" />
+              ) : (
+                <Undo2 size={13} strokeWidth={1.5} />
+              )}
             </button>
           )}
           <MessageTimestamp iso={turn.created_at} align="left" />
@@ -1221,6 +1339,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   onEditHumanTurn,
   onForkTurn,
   onUndoAssistantTurn,
+  checkpointByTranscriptId,
+  hasNativeSession,
   onMessageLinkCopied,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -1240,6 +1360,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const [highlightedId, setHighlightedId] = useState<number | null>(null);
 
   const turns = useMemo(() => buildTimelineTurns(items, liveTurn), [items, liveTurn]);
+  const latestSessionBoundaryIdx = useMemo(() => findLatestSessionBoundaryIndex(turns), [turns]);
   // 收集已在历史 work_entries 中渲染的 subagent_id，避免实时记录重复挂载
   const orphanSubagentGroups = useMemo(() => {
     if (!nativeSubagentRuns) return [];
@@ -1589,7 +1710,18 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                 />
               );
             }
+            const isInCurrentEpoch = idx > latestSessionBoundaryIdx;
             if (t.role === "human") {
+              const { allowEdit } = resolveTimelineTurnActions({
+                role: "human",
+                turnId: t.id,
+                isInCurrentEpoch,
+                hasEditHandler: Boolean(onEditHumanTurn),
+                hasUndoHandler: false,
+                hasForkHandler: false,
+                hasNativeSession,
+                checkpointByTranscriptId,
+              });
               return (
                 <HumanMessageCard
                   key={t.key}
@@ -1599,7 +1731,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                   workspaceId={workspaceId}
                   flowId={flowId}
                   highlighted={highlightedId === t.id}
-                  onEdit={onEditHumanTurn}
+                  onEdit={allowEdit ? onEditHumanTurn : undefined}
                   onCopyLink={handleCopyMessageLink}
                   onPreviewAttachment={setPreviewAtt}
                 />
@@ -1614,18 +1746,29 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                 />
               );
             }
-            const nextPersisted = turns.slice(idx + 1).find((x) => x.id > 0);
-            let prevHuman: UndoAssistantPayload["prevHumanTurn"] = null;
-            for (let j = idx - 1; j >= 0; j--) {
-              if (turns[j].role === "human" && turns[j].id > 0) {
-                prevHuman = {
-                  id: turns[j].id,
-                  content: turns[j].content,
-                  attachments: turns[j].attachments,
-                };
-                break;
-              }
-            }
+            const { nextPersisted, prevHuman: prevHumanTurnRaw } = findAdjacentDialogTurns(
+              turns,
+              idx
+            );
+            const prevHuman: UndoAssistantPayload["prevHumanTurn"] = prevHumanTurnRaw
+              ? {
+                  id: prevHumanTurnRaw.id,
+                  content: prevHumanTurnRaw.content,
+                  attachments: prevHumanTurnRaw.attachments,
+                }
+              : null;
+            const { allowUndo, allowFork } = resolveTimelineTurnActions({
+              role: "assistant",
+              turnId: t.id,
+              prevHumanId: prevHuman?.id ?? null,
+              nextTurnId: nextPersisted?.id ?? null,
+              isInCurrentEpoch,
+              hasEditHandler: false,
+              hasUndoHandler: Boolean(onUndoAssistantTurn),
+              hasForkHandler: Boolean(onForkTurn),
+              hasNativeSession,
+              checkpointByTranscriptId,
+            });
             return (
               <AssistantMessageCard
                 key={t.key}
@@ -1638,8 +1781,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                 nativeSubagentRuns={nativeSubagentRuns}
                 onInspectSubagent={onInspectSubagent}
                 onStopSubagent={onStopSubagent}
-                onFork={onForkTurn}
-                onUndo={onUndoAssistantTurn}
+                onFork={allowFork ? onForkTurn : undefined}
+                onUndo={allowUndo ? onUndoAssistantTurn : undefined}
               />
             );
           })}

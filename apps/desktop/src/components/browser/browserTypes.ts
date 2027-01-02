@@ -5,6 +5,7 @@ export type ContentBrowserTabKind =
   | "trace"
   | "artifacts"
   | "artifact"
+  | "diff"
   | "files"
   | "file"
   | "terminal"

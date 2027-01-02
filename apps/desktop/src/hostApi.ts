@@ -62,6 +62,7 @@ import {
   FlowRecord,
   FlowReplayReport,
   FlowRuntimeOptionsResult,
+  FlowRuntimeV3State,
   FsDirListing,
   FsFileContent,
   FsSearchHit,
@@ -96,9 +97,12 @@ import {
   PluginDescriptor,
   PluginExtensionSnapshot,
   PromptTemplateItem,
+  QueueDeliveryMode,
   RenderPluginUiInput,
   ResiliencePolicy,
   RespondRuntimePermissionResult,
+  RewindAction,
+  RewindOrchestratorOutcome,
   RsiProposalRecord,
   RuntimeConfigInput,
   RuntimeCommandsResult,
@@ -110,11 +114,14 @@ import {
   SharedMcpInput,
   SharedMcpServer,
   SharedSkill,
+  SideQuestionOutcome,
+  SideQuestionTurn,
   PtyOpenResult,
   SubagentRunRecord,
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
+  TurnDiffRecord,
   UiSlotKind,
   UpdateFlowRuntimeOptionsInput,
   UsageSettings,
@@ -331,6 +338,60 @@ export function createHostApi(
         flow_id: flowId,
         subagent_id: subagentId,
       }),
+    getFlowRuntimeV3State: (flowId: string) =>
+      rpc<FlowRuntimeV3State>("get_flow_runtime_v3_state", { flow_id: flowId }),
+    compactOrchestratorSession: (flowId: string, instructions?: string | null) =>
+      rpc<void>("compact_orchestrator_session", {
+        flow_id: flowId,
+        instructions: instructions ?? null,
+      }),
+    setOrchestratorAutoCompaction: (flowId: string, enabled: boolean) =>
+      rpc<void>("set_orchestrator_auto_compaction", {
+        flow_id: flowId,
+        enabled,
+      }),
+    rewindOrchestratorTurnV3: (
+      flowId: string,
+      targetTranscriptId: number,
+      revertFiles = false,
+      action: RewindAction = "apply"
+    ) =>
+      rpc<RewindOrchestratorOutcome>("rewind_orchestrator_turn_v3", {
+        flow_id: flowId,
+        target_transcript_id: targetTranscriptId,
+        revert_files: revertFiles,
+        action,
+      }),
+    askSideQuestion: (flowId: string, question: string, history?: SideQuestionTurn[]) =>
+      rpc<SideQuestionOutcome>("ask_side_question", {
+        flow_id: flowId,
+        question,
+        history: history ?? [],
+      }),
+    enqueueNativeFollowup: (
+      flowId: string,
+      message: string,
+      attachments?: ChatAttachmentUpload[]
+    ) =>
+      rpc<void>("enqueue_native_followup", {
+        flow_id: flowId,
+        message,
+        attachments: attachments ?? [],
+      }),
+    configureNativeQueue: (
+      flowId: string,
+      steeringMode?: QueueDeliveryMode | null,
+      followupMode?: QueueDeliveryMode | null,
+      clear = false
+    ) =>
+      rpc<void>("configure_native_queue", {
+        flow_id: flowId,
+        steering_mode: steeringMode ?? null,
+        followup_mode: followupMode ?? null,
+        clear,
+      }),
+    getSessionTurnDiffs: (flowId: string) =>
+      rpc<TurnDiffRecord[]>("get_session_turn_diffs", { flow_id: flowId }),
     revertOrchestratorTurn: (workspaceId: string, flowId: string, transcriptItemId: number) =>
       rpc<number>("revert_orchestrator_turn", {
         workspace_id: workspaceId,
@@ -342,11 +403,17 @@ export function createHostApi(
         workspace_id: workspaceId,
         flow_id: flowId,
       }),
-    forkOrchestratorTurn: (workspaceId: string, flowId: string, transcriptItemId: number) =>
+    forkOrchestratorTurn: (
+      workspaceId: string,
+      flowId: string,
+      transcriptItemId: number,
+      newTitle?: string | null
+    ) =>
       rpc<FlowRecord>("fork_orchestrator_turn", {
         workspace_id: workspaceId,
         flow_id: flowId,
         transcript_item_id: transcriptItemId,
+        ...(newTitle ? { new_title: newTitle } : {}),
       }),
     sendOrchestratorFollowup: (
       workspaceId: string,
