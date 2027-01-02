@@ -770,7 +770,640 @@
   cursor: not-allowed;
 }
 
-/* ---------- 5. 统一键盘焦点环与减弱动效 ---------- */
+/* ---------- 5. 超长思考有界滚动与流式纯文本尾部 ---------- */
+
+.zf-tl-thinking-wrap {
+  margin: 4px 0 8px 23px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.zf-tl-thinking-wrap .zf-tl-thinking-expanded {
+  margin: 0;
+  padding-right: 4px;
+}
+
+.zf-tl-thinking-expanded.is-unbounded {
+  max-height: none;
+  overflow-y: visible;
+}
+
+.zf-tl-thinking-tail-note {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  line-height: 1.4;
+}
+
+.zf-tl-thinking-plain {
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-sm);
+  line-height: 1.65;
+}
+
+.zf-tl-thinking-footer {
+  display: flex;
+  align-items: center;
+  padding-top: 2px;
+}
+
+.zf-tl-thinking-toggle-btn {
+  padding: 2px 6px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-muted);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-tl-thinking-toggle-btn:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+/* ---------- 6. TurnDiffSheet 原生轮次变更查看器 ---------- */
+
+.zf-tdiff-root {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+}
+
+.zf-tdiff-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  flex-shrink: 0;
+}
+
+.zf-tdiff-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.zf-tdiff-header-icon {
+  color: var(--zf-text-secondary);
+  flex-shrink: 0;
+}
+
+.zf-tdiff-title {
+  font-size: var(--zf-text-sm);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+  white-space: nowrap;
+}
+
+.zf-tdiff-cumulative-tag {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--zf-radius-pill);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-well);
+  color: var(--zf-text-muted);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.zf-tdiff-count {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  white-space: nowrap;
+}
+
+.zf-tdiff-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.zf-tdiff-icon-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-tdiff-icon-btn:hover:not(:disabled) {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-tdiff-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.zf-tdiff-turn-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  overflow-x: auto;
+  flex-shrink: 0;
+  overscroll-behavior: contain;
+}
+
+.zf-tdiff-turn-pill {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--zf-radius-pill);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-well);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-tdiff-turn-pill:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-tdiff-turn-pill.is-active {
+  background: var(--zf-accent-soft);
+  border-color: var(--zf-accent-border);
+  color: var(--zf-text-primary);
+}
+
+.zf-tdiff-turn-pill-count {
+  color: var(--zf-text-muted);
+}
+
+.zf-tdiff-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 14px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.zf-tdiff-empty {
+  margin: auto 0;
+  padding: 36px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--zf-text-muted);
+  font-size: var(--zf-text-xs);
+}
+
+.zf-tdiff-file-index {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-well);
+}
+
+.zf-tdiff-file-index-row {
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-tdiff-file-index-row:hover,
+.zf-tdiff-file-index-row.is-active {
+  background: var(--zf-bg-hover);
+}
+
+.zf-tdiff-file-index-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+}
+
+.zf-tdiff-status-badge {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--zf-radius-xs);
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.zf-tdiff-status-badge.is-added {
+  background: var(--zf-diff-add-bg);
+  color: var(--zf-diff-add-fg);
+}
+
+.zf-tdiff-status-badge.is-deleted {
+  background: var(--zf-diff-del-bg);
+  color: var(--zf-diff-del-fg);
+}
+
+.zf-tdiff-status-badge.is-modified {
+  background: var(--zf-info-soft);
+  color: var(--zf-info-fg);
+}
+
+.zf-tdiff-status-badge.is-renamed {
+  background: var(--zf-warn-soft);
+  color: var(--zf-warn-fg);
+}
+
+.zf-tdiff-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.zf-tdiff-file-card {
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-canvas);
+  overflow: hidden;
+}
+
+.zf-tdiff-file-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-well);
+}
+
+.zf-tdiff-file-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.zf-tdiff-file-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zf-tdiff-rename-from {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.zf-tdiff-drawer-layer {
+  inset: 0;
+  z-index: var(--zf-z-modal);
+  display: flex;
+  justify-content: flex-end;
+  pointer-events: auto;
+}
+
+.zf-tdiff-drawer-layer.is-pane {
+  position: absolute;
+}
+
+.zf-tdiff-drawer-layer.is-viewport {
+  position: fixed;
+}
+
+.zf-tdiff-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--zf-backdrop);
+  opacity: 0.35;
+}
+
+.zf-tdiff-drawer-panel {
+  position: relative;
+  width: min(560px, 94%);
+  max-width: 100%;
+  height: 100%;
+  background: var(--zf-bg-surface);
+  border-left: 1px solid var(--zf-border-default);
+  box-shadow: var(--zf-shadow-lg);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* ---------- 7. ComposerQueueTray 暂停条、行内编辑与 Pi 队列模式菜单 ---------- */
+
+.zf-tl-queue-tray.is-native-compact {
+  padding: 6px 10px;
+}
+
+.zf-queue-hold-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 8px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid var(--zf-warn-border);
+  background: var(--zf-warn-soft);
+  color: var(--zf-warn-fg);
+  font-size: var(--zf-text-xs);
+}
+
+.zf-queue-hold-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.zf-queue-hold-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zf-queue-tray-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.zf-queue-header-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.zf-queue-mode-trigger {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-well);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-queue-mode-trigger:hover:not(:disabled),
+.zf-queue-mode-trigger.is-active {
+  background: var(--zf-bg-hover);
+  border-color: var(--zf-border-default);
+  color: var(--zf-text-primary);
+}
+
+.zf-queue-mode-trigger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.zf-queue-mode-menu {
+  position: fixed;
+  z-index: var(--zf-z-popover);
+  width: 240px;
+  max-width: calc(100vw - 16px);
+  padding: 6px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-elevated);
+  box-shadow: var(--zf-shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.zf-queue-mode-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.zf-queue-mode-section-title {
+  padding: 4px 8px 2px;
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  color: var(--zf-text-muted);
+}
+
+.zf-queue-mode-option {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-xs);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-queue-mode-option:hover:not(:disabled) {
+  background: var(--zf-bg-hover);
+}
+
+.zf-queue-mode-option.is-active {
+  background: var(--zf-accent-soft);
+  color: var(--zf-text-primary);
+  font-weight: 500;
+}
+
+.zf-queue-mode-option.is-danger {
+  color: var(--zf-err-fg);
+}
+
+.zf-queue-mode-option.is-danger:hover:not(:disabled) {
+  background: var(--zf-err-soft);
+}
+
+.zf-queue-mode-option:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.zf-queue-mode-danger-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.zf-queue-mode-divider {
+  height: 1px;
+  margin: 2px 4px;
+  background: var(--zf-border-subtle);
+}
+
+.zf-tl-queue-item.is-editing {
+  padding: 4px 0;
+  align-items: stretch;
+}
+
+.zf-queue-inline-editor {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-well);
+}
+
+.zf-queue-inline-attachments {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.zf-queue-inline-textarea {
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 6px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  font-family: var(--zf-font-sans);
+  font-size: var(--zf-text-xs);
+  line-height: 1.45;
+  resize: vertical;
+  transition: border-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-queue-inline-textarea:focus-visible {
+  outline: none;
+  border-color: var(--zf-accent-border);
+  box-shadow: 0 0 0 2px var(--zf-focus-ring);
+}
+
+.zf-queue-inline-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.zf-queue-inline-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-queue-inline-btn:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-queue-inline-btn.is-primary {
+  background: var(--zf-primary-bg);
+  color: var(--zf-primary-fg);
+  border-color: transparent;
+}
+
+.zf-queue-inline-btn.is-primary:hover {
+  background: var(--zf-primary-bg-hover);
+}
+
+.zf-tl-queue-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* ---------- 8. 统一键盘焦点环与减弱动效 ---------- */
 
 .zf-ctx-ring-trigger:focus-visible,
 .zf-btw-icon-trigger:focus-visible,
@@ -778,7 +1411,14 @@
 .zf-rewind-option:focus-visible,
 .zf-staged-rewind-btn:focus-visible,
 .zf-btw-close-btn:focus-visible,
-.zf-btw-send-btn:focus-visible {
+.zf-btw-send-btn:focus-visible,
+.zf-tl-thinking-toggle-btn:focus-visible,
+.zf-tdiff-icon-btn:focus-visible,
+.zf-tdiff-turn-pill:focus-visible,
+.zf-tdiff-file-index-row:focus-visible,
+.zf-queue-mode-trigger:focus-visible,
+.zf-queue-mode-option:focus-visible,
+.zf-queue-inline-btn:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--zf-focus-ring);
 }
@@ -794,7 +1434,15 @@
   .zf-staged-rewind-btn,
   .zf-btw-close-btn,
   .zf-btw-input,
-  .zf-btw-send-btn {
+  .zf-btw-send-btn,
+  .zf-tl-thinking-toggle-btn,
+  .zf-tdiff-icon-btn,
+  .zf-tdiff-turn-pill,
+  .zf-tdiff-file-index-row,
+  .zf-queue-mode-trigger,
+  .zf-queue-mode-option,
+  .zf-queue-inline-textarea,
+  .zf-queue-inline-btn {
     transition: none;
   }
 }

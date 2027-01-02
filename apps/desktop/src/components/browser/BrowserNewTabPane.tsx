@@ -3,6 +3,7 @@ import {
   Activity,
   Bot,
   FileCode2,
+  FileDiff,
   FileText,
   FolderTree,
   Layers,
@@ -27,12 +28,14 @@ interface Props {
   hostId?: HostId;
   rootPath: string;
   artifactCount: number;
+  /** 可选：原生轮次 Diff 变更文件计数（仅当 `"diff"` 在 `coreTabKinds` 中时展示） */
+  turnDiffCount?: number;
   traceNodes?: BrowserNewTabTraceNode[];
-  /** 允许打开的核心面板（默认全部；普通对话仅开放 files / terminal） */
-  coreTabKinds?: ReadonlyArray<"canvas" | "artifacts" | "files" | "terminal">;
+  /** 允许打开的核心面板（默认不含 diff，仅当运行时支持原生 diff 或存在历史记录时开放 `"diff"`） */
+  coreTabKinds?: ReadonlyArray<"canvas" | "artifacts" | "diff" | "files" | "terminal">;
   /** 已加载插件注册的抽屉扩展插槽列表（drawer-tab） */
   pluginDrawerSlots?: IndexedUiSlot[];
-  onOpenCoreTab: (kind: "canvas" | "artifacts" | "files" | "terminal") => void;
+  onOpenCoreTab: (kind: "canvas" | "artifacts" | "diff" | "files" | "terminal") => void;
   onOpenTraceNode: (nodeKey: string) => void;
   onOpenFile: (filePath: string, relPath: string) => void;
   onOpenPluginSlot?: (slot: IndexedUiSlot) => void;
@@ -45,6 +48,7 @@ export function BrowserNewTabPane({
   hostId = LOCAL_HOST_ID,
   rootPath,
   artifactCount,
+  turnDiffCount = 0,
   traceNodes = [],
   coreTabKinds = ALL_CORE_TAB_KINDS,
   pluginDrawerSlots = [],
@@ -146,6 +150,19 @@ export function BrowserNewTabPane({
                       )}
                     </div>
                     <span>交付件</span>
+                  </Card>
+                )}
+                {coreTabKinds.includes("diff") && (
+                  <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("diff")}>
+                    <div className="zf-nt-card-top">
+                      <FileDiff size={16} strokeWidth={1.5} />
+                      {turnDiffCount > 0 && (
+                        <Badge variant="neutral" mono>
+                          {turnDiffCount}
+                        </Badge>
+                      )}
+                    </div>
+                    <span>轮次变更</span>
                   </Card>
                 )}
                 {coreTabKinds.includes("files") && (

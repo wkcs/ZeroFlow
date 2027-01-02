@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   FileCode2,
+  FileDiff,
   FileText,
   FolderTree,
   Layers,
@@ -61,6 +62,8 @@ function TabIcon({ kind }: { kind: ContentBrowserTab["kind"] }) {
     case "artifacts":
     case "artifact":
       return <FileCode2 size={13} strokeWidth={1.5} />;
+    case "diff":
+      return <FileDiff size={13} strokeWidth={1.5} />;
     case "files":
       return <FolderTree size={13} strokeWidth={1.5} />;
     case "file":

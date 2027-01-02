@@ -16,6 +16,7 @@ import {
 } from "../src/preview/mockRuntimeV3Fixtures";
 import { PLAIN_CHAT_WORKFLOW_ID } from "../src/utils/plainChat";
 import {
+  canPromoteQueuedItemToSteer,
   createStickyForceTracker,
   findAdjacentDialogTurns,
   findLatestSessionBoundaryIndex,
@@ -24,7 +25,11 @@ import {
   parseContextBreakdown,
   resolveTimelineActionAvailability,
   resolveTimelineTurnActions,
+  shouldAutoDrainQueuedMessages,
+  shouldRouteSubmitToNativeFollowup,
+  shouldShowTurnDiffEntry,
 } from "../src/components/chat/runtimeV3Capabilities";
+import { resolveTurnDiffFiles } from "../src/components/chat/TurnDiffSheet";
 import { isNativeImeKeyEvent } from "../src/utils/ime";
 import type {
   FlowRecord,
@@ -706,5 +711,178 @@ describe("createStickyForceTracker & isNativeImeKeyEvent", () => {
     expect(isNativeImeKeyEvent({ isComposing: false, key: "Process", keyCode: 229 } as KeyboardEvent)).toBe(true);
     expect(isNativeImeKeyEvent({ isComposing: false, key: "Escape", keyCode: 229 } as KeyboardEvent)).toBe(true);
     expect(isNativeImeKeyEvent({ isComposing: false, key: "Escape", keyCode: 27 } as KeyboardEvent)).toBe(false);
+  });
+});
+
+describe("Task 10 队列 Hold / 原生 Follow-up / Steer 门控与 TurnDiff 诚实显隐", () => {
+  test("shouldShowTurnDiffEntry 仅在 supports_turn_diff 或已有历史 turnDiffs 时显式开放", () => {
+    const codexCaps = makeCapabilities({ supports_turn_diff: true });
+    const claudeCaps = makeCapabilities({ supports_turn_diff: false });
+    expect(shouldShowTurnDiffEntry(codexCaps, 0)).toBe(true);
+    expect(shouldShowTurnDiffEntry(claudeCaps, 0)).toBe(false);
+    expect(shouldShowTurnDiffEntry(claudeCaps, 2)).toBe(true);
+    expect(shouldShowTurnDiffEntry(null, 0)).toBe(false);
+    expect(shouldShowTurnDiffEntry(null, 1)).toBe(true);
+  });
+
+  test("shouldAutoDrainQueuedMessages 在 queueHeld=true 时严禁自动消费待发队列", () => {
+    expect(
+      shouldAutoDrainQueuedMessages({
+        isBusy: false,
+        isSending: false,
+        queueHeld: true,
+        queuedCount: 2,
+      })
+    ).toBe(false);
+    expect(
+      shouldAutoDrainQueuedMessages({
+        isBusy: false,
+        isSending: false,
+        queueHeld: false,
+        queuedCount: 2,
+      })
+    ).toBe(true);
+    expect(
+      shouldAutoDrainQueuedMessages({
+        isBusy: true,
+        isSending: false,
+        queueHeld: false,
+        queuedCount: 2,
+      })
+    ).toBe(false);
+    expect(
+      shouldAutoDrainQueuedMessages({
+        isBusy: false,
+        isSending: false,
+        queueHeld: false,
+        queuedCount: 0,
+      })
+    ).toBe(false);
+  });
+
+  test("canPromoteQueuedItemToSteer 与 shouldRouteSubmitToNativeFollowup 按真实能力位严格门控", () => {
+    const piCaps = makeCapabilities({
+      steering: "inject-live",
+      supports_native_followup_queue: true,
+      supports_queue_mode: true,
+    });
+    const dshCaps = makeCapabilities({
+      steering: "none",
+      supports_native_followup_queue: false,
+      supports_queue_mode: false,
+    });
+    const piAvail = resolveTimelineActionAvailability(piCaps, true);
+    const dshAvail = resolveTimelineActionAvailability(dshCaps, true);
+
+    expect(piAvail.canSteer).toBe(true);
+    expect(piAvail.canNativeFollowup).toBe(true);
+    expect(piAvail.canConfigureQueueMode).toBe(true);
+    expect(dshAvail.canSteer).toBe(false);
+    expect(dshAvail.canNativeFollowup).toBe(false);
+    expect(dshAvail.canConfigureQueueMode).toBe(false);
+
+    // 提拔 Steer 仅允许 busy && steering !== "none" && 非斜杠命令
+    expect(canPromoteQueuedItemToSteer({ isBusy: true, canSteer: true, text: "先检查测试" })).toBe(true);
+    expect(canPromoteQueuedItemToSteer({ isBusy: true, canSteer: false, text: "先检查测试" })).toBe(false);
+    expect(canPromoteQueuedItemToSteer({ isBusy: false, canSteer: true, text: "先检查测试" })).toBe(false);
+    expect(canPromoteQueuedItemToSteer({ isBusy: true, canSteer: true, text: "/compact 精简" })).toBe(false);
+    expect(canPromoteQueuedItemToSteer({ isBusy: true, canSteer: true, text: "/src/main.rs 改这里" })).toBe(true);
+
+    // 忙碌期直通原生 follow-up 仅在 supports_native_followup_queue 且非斜杠命令时生效
+    expect(
+      shouldRouteSubmitToNativeFollowup({
+        isBusy: true,
+        isSending: false,
+        canNativeFollowup: true,
+        isSlash: false,
+      })
+    ).toBe(true);
+    expect(
+      shouldRouteSubmitToNativeFollowup({
+        isBusy: true,
+        isSending: false,
+        canNativeFollowup: true,
+        isSlash: true,
+      })
+    ).toBe(false);
+    expect(
+      shouldRouteSubmitToNativeFollowup({
+        isBusy: false,
+        isSending: false,
+        canNativeFollowup: true,
+        isSlash: false,
+      })
+    ).toBe(false);
+    expect(
+      shouldRouteSubmitToNativeFollowup({
+        isBusy: true,
+        isSending: false,
+        canNativeFollowup: false,
+        isSlash: false,
+      })
+    ).toBe(false);
+  });
+
+  test("resolveTurnDiffFiles 优先读取 files，缺失时兼容解析 files_json 与 unified_diff", () => {
+    const withFiles = resolveTurnDiffFiles({
+      flow_id: "f1",
+      scope_key: "_orchestrator",
+      turn_id: "t1",
+      runtime_id: "codex",
+      unified_diff: null,
+      files: [
+        {
+          path: "src/app.ts",
+          old_path: null,
+          status: "modified",
+          unified_diff: "@@ -1,1 +1,2 @@\n a\n+b",
+          additions: 1,
+          deletions: 0,
+        },
+      ],
+      is_cumulative: false,
+      updated_at: "2027-01-02T00:00:00Z",
+    });
+    expect(withFiles.length).toBe(1);
+    expect(withFiles[0]?.path).toBe("src/app.ts");
+    expect(withFiles[0]?.additions).toBe(1);
+
+    const fromFilesJson = resolveTurnDiffFiles({
+      flow_id: "f1",
+      scope_key: "_orchestrator",
+      turn_id: "t2",
+      runtime_id: "grok-build",
+      unified_diff: null,
+      files: [],
+      files_json: JSON.stringify([
+        {
+          path: "src/new.ts",
+          status: "added",
+          unified_diff: "@@ -0,0 +1,1 @@\n+export const x = 1;",
+          additions: 1,
+          deletions: 0,
+        },
+      ]),
+      is_cumulative: false,
+      updated_at: "2027-01-02T00:00:01Z",
+    });
+    expect(fromFilesJson.length).toBe(1);
+    expect(fromFilesJson[0]?.status).toBe("added");
+
+    const fromUnified = resolveTurnDiffFiles({
+      flow_id: "f1",
+      scope_key: "_orchestrator",
+      turn_id: "t3",
+      runtime_id: "codex",
+      unified_diff:
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n keep",
+      files: [],
+      is_cumulative: true,
+      updated_at: "2027-01-02T00:00:02Z",
+    });
+    expect(fromUnified.length).toBe(1);
+    expect(fromUnified[0]?.path).toBe("src/lib.rs");
+    expect(fromUnified[0]?.additions).toBe(1);
+    expect(fromUnified[0]?.deletions).toBe(1);
   });
 });

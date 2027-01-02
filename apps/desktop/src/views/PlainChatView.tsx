@@ -22,8 +22,10 @@ import { ChatComposer } from "../components/chat/ChatComposer";
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
 import { MessagesTimeline } from "../components/chat/MessagesTimeline";
 import { RewindConfirmModal } from "../components/chat/RewindConfirmModal";
+import { shouldAutoDrainQueuedMessages } from "../components/chat/runtimeV3Capabilities";
 import { SideQuestionPopover } from "../components/chat/SideQuestionPopover";
 import { SubagentDetailDrawer } from "../components/chat/SubagentDetailDrawer";
+import { TurnDiffSheet } from "../components/chat/TurnDiffSheet";
 import { useFlowRuntimeV3Actions } from "../components/chat/useFlowRuntimeV3Actions";
 import { useFlowSubagents } from "../components/chat/useFlowSubagents";
 import {
@@ -46,6 +48,8 @@ import {
   setOptimisticHuman as storeSetOptimisticHuman,
   setOrchestratorLiveTurn,
   setQueuedMessages as storeSetQueuedMessages,
+  storeClearQueuedMessages,
+  storeSetQueueHeld,
   useFlowRuntimeSelection,
   useFlowSession,
 } from "../components/chat/flowSessionStore";
@@ -148,6 +152,7 @@ export function PlainChatView({
   const optimisticHumanEntry = sessionSnap.optimisticHuman;
   const isSending = sessionSnap.sending;
   const queuedMessages = sessionSnap.queuedMessages;
+  const queueHeld = sessionSnap.queueHeld;
 
   const [detail, setDetail] = useState<FlowDetail | null>(null);
   const [messages, setMessages] = useState<TranscriptItemRecord[]>(
@@ -223,7 +228,6 @@ export function PlainChatView({
   const sendChatRef = useRef<
     (payload: { text: string; attachments: ChatAttachment[] }) => Promise<void>
   >(async () => {});
-  const interruptedByUserRef = useRef(false);
   const v3Actions = useFlowRuntimeV3Actions({
     hostId,
     hostApi,
@@ -234,12 +238,10 @@ export function PlainChatView({
     runtimeConfigs,
     runtimeChoice,
     sessionSnap,
+    isBusy: isTurnBusyForHook,
     onReloadSession: () => loadAllRef.current(),
     onRestoreDraft: setRestoredDraft,
     onResendEdited: (payload) => sendChatRef.current(payload),
-    onBeforeRewind: () => {
-      interruptedByUserRef.current = true;
-    },
     onFlowForked,
   });
   const {
@@ -262,9 +264,11 @@ export function PlainChatView({
     isBusy: isTurnBusyForHook,
     capabilities: v3Actions.activeCapabilities,
     hasNativeSession: sessionSnap.hasNativeSession,
+    hasTurnDiffs: sessionSnap.turnDiffs.length > 0,
     onPluginCommandResult: setPluginCmdResult,
     onCompactSession: v3Actions.handleCompactSession,
     onOpenSideQuestion: v3Actions.openSideQuestion,
+    onOpenTurnDiff: v3Actions.openTurnDiffDrawer,
   });
 
   useEffect(() => {
@@ -485,7 +489,7 @@ export function PlainChatView({
       attachments: ChatAttachment[];
       slashCommand?: string;
     }) => {
-      interruptedByUserRef.current = false;
+      storeSetQueueHeld(sessionKey, false);
       const cleanMessage = (text || (slashCommand ?? "")).trim();
       const uploads = toAttachmentUploads(attachments);
       const anchorId = latestTranscriptId(messages);
@@ -589,21 +593,28 @@ export function PlainChatView({
   );
   sendChatRef.current = handleSendChat;
 
-  // 回合结束后自动发送排队消息
+  // 回合结束后自动发送排队消息（`queueHeld === true` 时严格暂停，等待用户显式恢复）
   const isBusy = Boolean(liveTurn) || Boolean(detail?.orchestrator_busy) || isSending;
   useEffect(() => {
-    if (isBusy || isSending || queuedMessages.length === 0 || interruptedByUserRef.current) {
+    if (
+      !shouldAutoDrainQueuedMessages({
+        isBusy,
+        isSending,
+        queueHeld,
+        queuedCount: queuedMessages.length,
+      })
+    ) {
       return;
     }
     const [nextItem, ...rest] = queuedMessages;
     storeSetQueuedMessages(sessionKey, rest);
     void handleSendChat({ text: nextItem.text, attachments: nextItem.attachments });
-  }, [sessionKey, isBusy, isSending, queuedMessages, handleSendChat]);
+  }, [sessionKey, isBusy, isSending, queuedMessages, queueHeld, handleSendChat]);
 
   const handleInterrupt = async (force = false) => {
     if (!force && stoppingRef.current) return;
     stoppingRef.current = true;
-    interruptedByUserRef.current = true;
+    storeSetQueueHeld(sessionKey, true);
     try {
       await hostApi.interruptOrchestrator(workspaceId, flowId, force);
       clearOrchestratorLiveTurn(sessionKey);
@@ -617,6 +628,7 @@ export function PlainChatView({
   };
 
   const handleQueueMessage = (payload: { text: string; attachments: ChatAttachment[] }) => {
+    storeSetQueueHeld(sessionKey, false);
     storeSetQueuedMessages(sessionKey, (prev) => [
       ...prev,
       {
@@ -629,7 +641,7 @@ export function PlainChatView({
   };
 
   const handleSteerMessage = async (payload: { text: string; attachments: ChatAttachment[] }) => {
-    interruptedByUserRef.current = false;
+    storeSetQueueHeld(sessionKey, false);
     if (!detailRef.current?.orchestrator_busy && !getFlowSessionSnapshot(sessionKey).sending) {
       await handleSendChat(payload);
       return;
@@ -680,7 +692,7 @@ export function PlainChatView({
   const handleClearSession = async () => {
     try {
       await hostApi.clearOrchestratorSession(workspaceId, flowId);
-      storeSetQueuedMessages(sessionKey, []);
+      storeClearQueuedMessages(sessionKey);
       await v3Actions.refreshRuntimeV3State(true);
       await loadAll();
       toast.ok("已开启新会话，后续消息将使用全新运行时上下文");
@@ -967,6 +979,15 @@ export function PlainChatView({
                 onClose={() => setInspectedSubagentId(null)}
               />
             )}
+            <TurnDiffSheet
+              variant="drawer"
+              open={v3Actions.turnDiffDrawerOpen}
+              portalContainer={drawerPortalEl}
+              turnDiffs={sessionSnap.turnDiffs}
+              loading={v3Actions.turnDiffsLoading}
+              onRefresh={() => v3Actions.refreshTurnDiffs(false)}
+              onClose={v3Actions.closeTurnDiffDrawer}
+            />
             <ChatComposer
               hostId={hostId}
               workspaceId={workspaceId}
@@ -994,13 +1015,24 @@ export function PlainChatView({
               restoredDraft={restoredDraft}
               isBusy={isBusy}
               queuedMessages={queuedMessages}
+              queueHeld={queueHeld}
               onInterrupt={(force) => handleInterrupt(force)}
               onQueueMessage={handleQueueMessage}
               onSteerMessage={handleSteerMessage}
-              onRemoveQueued={(id) =>
-                storeSetQueuedMessages(sessionKey, (prev) => prev.filter((q) => q.id !== id))
-              }
+              onRemoveQueued={v3Actions.handleRemoveQueued}
               onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
+              onResumeQueue={v3Actions.handleResumeQueue}
+              onClearQueue={v3Actions.handleClearQueue}
+              onReorderQueued={v3Actions.handleReorderQueued}
+              onUpdateQueued={v3Actions.handleUpdateQueued}
+              onEnqueueNativeFollowup={v3Actions.handleEnqueueNativeFollowup}
+              onConfigureQueue={v3Actions.handleConfigureQueue}
+              configuringQueue={v3Actions.configuringQueue}
+              nativeQueuedCount={v3Actions.nativeQueuedCount}
+              canShowTurnDiff={v3Actions.canShowTurnDiff}
+              turnDiffOpen={v3Actions.turnDiffDrawerOpen}
+              turnDiffCount={v3Actions.latestTurnDiffFileCount}
+              onOpenTurnDiff={v3Actions.toggleTurnDiffDrawer}
               draftKey={`plain:${sessionKey}`}
               showHandoffPicker={willSwitchRuntime}
               handoffMode={handoffMode}

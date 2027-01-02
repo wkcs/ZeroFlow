@@ -5567,6 +5567,9 @@
 
 .zf-tl-thinking-expanded {
   margin: 4px 0 8px 23px;
+  max-height: 360px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   color: var(--zf-text-primary);
 }
 
@@ -14998,18 +15001,9 @@
 }
 
 /* --- 运维与度量 → 跨项目 Worktree 总池 --- */
-.zf-wt-pool-pane {
-  width: 100%;
-}
-
-.zf-wt-pool-toolbar {
-  padding: 2px 0;
-}
-
-.zf-wt-pool-empty {
-  width: 100%;
-}
-
+.zf-wt-pool-pane { width: 100%; }
+.zf-wt-pool-toolbar { padding: 2px 0; }
+.zf-wt-pool-empty { width: 100%; }
 .zf-wt-pool-card {
   transition: border-color var(--zf-duration-fast) var(--zf-ease),
     background-color var(--zf-duration-fast) var(--zf-ease);

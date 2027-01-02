@@ -13,6 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { api } from "../../api";
 import { useI18n } from "../../i18n";
 import type {
+  ChatAttachmentUpload,
   FlowRecord,
   HostId,
   RewindAction,
@@ -23,20 +24,28 @@ import type {
 } from "../../types";
 import { toast } from "../ui";
 import type { ChatAttachment } from "./chatTypes";
+import type { ConfigureQueuePayload } from "./ComposerQueueTray";
 import {
   getFlowRuntimeV3StreamSeq,
   getFlowSessionSnapshot,
   setQueuedMessages as storeSetQueuedMessages,
   storeApplyRuntimeV3Delta,
+  storeClearQueuedMessages,
   storeHydrateRuntimeV3State,
+  storeHydrateTurnDiffs,
+  storeReorderQueuedMessage,
+  storeSetQueueHeld,
+  storeUpdateQueuedMessage,
   type FlowSessionSnapshot,
 } from "./flowSessionStore";
 import type { UndoAssistantPayload } from "./MessagesTimeline";
 import {
   createStickyForceTracker,
   resolveTimelineActionAvailability,
+  shouldShowTurnDiffEntry,
   type StickyForceTracker,
 } from "./runtimeV3Capabilities";
+import { resolveTurnDiffFiles } from "./TurnDiffSheet";
 import type { SideQuestionInitialPrompt } from "./SideQuestionPopover";
 
 export { resolveTimelineActionAvailability };
@@ -70,8 +79,24 @@ export interface UseFlowRuntimeV3ActionsParams {
   onReloadSession: () => Promise<void>;
   onRestoreDraft: (draft: { id: number; text: string; attachments: ChatAttachment[] }) => void;
   onResendEdited: (payload: { text: string; attachments: ChatAttachment[] }) => Promise<void>;
+  isBusy?: boolean;
   onBeforeRewind?: () => void;
   onFlowForked?: (flow: FlowRecord, hostId: HostId) => void;
+}
+
+function toV3AttachmentUploads(attachments: ChatAttachment[]): ChatAttachmentUpload[] {
+  return attachments
+    .filter((a) => Boolean(a.dataBase64))
+    .map((a) => ({
+      id: a.id,
+      name: a.name,
+      mime: a.mime,
+      size: a.size,
+      data_base64: a.dataBase64!,
+      width: a.width,
+      height: a.height,
+      thumbnail_data_url: a.thumbnail_data_url,
+    }));
 }
 
 export function useFlowRuntimeV3Actions({
@@ -87,6 +112,7 @@ export function useFlowRuntimeV3Actions({
   onReloadSession,
   onRestoreDraft,
   onResendEdited,
+  isBusy = false,
   onBeforeRewind,
   onFlowForked,
 }: UseFlowRuntimeV3ActionsParams) {
@@ -101,6 +127,10 @@ export function useFlowRuntimeV3Actions({
   const [sideQuestionInitial, setSideQuestionInitial] = useState<SideQuestionInitialPrompt | null>(
     null
   );
+  const [turnDiffDrawerOpen, setTurnDiffDrawerOpen] = useState(false);
+  const [turnDiffsLoading, setTurnDiffsLoading] = useState(false);
+  const [configuringQueue, setConfiguringQueue] = useState(false);
+  const [nativeQueuedCount, setNativeQueuedCount] = useState(0);
 
   const activeSessionKeyRef = useRef(sessionKey);
   const forceTrackerRef = useRef<StickyForceTracker>(createStickyForceTracker());
@@ -127,7 +157,17 @@ export function useFlowRuntimeV3Actions({
     setPendingRewind(null);
     setSideQuestionOpen(false);
     setSideQuestionInitial(null);
+    setTurnDiffDrawerOpen(false);
+    setTurnDiffsLoading(false);
+    setNativeQueuedCount(0);
   }, [sessionKey, settlePendingEdit]);
+
+  // 回合空闲后归零运行时原生跟进队列本地计数
+  useEffect(() => {
+    if (!isBusy) {
+      setNativeQueuedCount(0);
+    }
+  }, [isBusy]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -163,12 +203,51 @@ export function useFlowRuntimeV3Actions({
     }
   }, [availability.canRewind, pendingRewind, settlePendingEdit]);
 
+  const canShowTurnDiff = useMemo(
+    () => shouldShowTurnDiffEntry(activeCapabilities, sessionSnap.turnDiffs.length),
+    [activeCapabilities, sessionSnap.turnDiffs.length]
+  );
+
+  const latestTurnDiffFileCount = useMemo(() => {
+    const latest = sessionSnap.turnDiffs[sessionSnap.turnDiffs.length - 1] ?? null;
+    return resolveTurnDiffFiles(latest).length;
+  }, [sessionSnap.turnDiffs]);
+
   useEffect(() => {
     if (!availability.canAskSideQuestion && sideQuestionOpen) {
       setSideQuestionOpen(false);
       setSideQuestionInitial(null);
     }
   }, [availability.canAskSideQuestion, sideQuestionOpen]);
+
+  useEffect(() => {
+    if (!canShowTurnDiff && turnDiffDrawerOpen) {
+      setTurnDiffDrawerOpen(false);
+    }
+  }, [canShowTurnDiff, turnDiffDrawerOpen]);
+
+  const refreshTurnDiffs = useCallback(
+    async (force = false) => {
+      if (!flowId) return;
+      const reqKey = sessionKey;
+      const snapshotSeq = getFlowRuntimeV3StreamSeq(reqKey);
+      setTurnDiffsLoading(true);
+      try {
+        const diffs = await hostApi.getSessionTurnDiffs(flowId);
+        if (!mountedRef.current || activeSessionKeyRef.current !== reqKey) {
+          return;
+        }
+        storeHydrateTurnDiffs(reqKey, Array.isArray(diffs) ? diffs : [], { force, snapshotSeq });
+      } catch {
+        // 静默容错，保留现有已收到的流式 Diff 记录
+      } finally {
+        if (mountedRef.current && activeSessionKeyRef.current === reqKey) {
+          setTurnDiffsLoading(false);
+        }
+      }
+    },
+    [flowId, hostApi, sessionKey]
+  );
 
   const refreshRuntimeV3State = useCallback(
     async (force = false) => {
@@ -188,18 +267,23 @@ export function useFlowRuntimeV3Actions({
         }
         storeHydrateRuntimeV3State(reqKey, state, { force: appliedForce, snapshotSeq });
         setV3StateLoaded(true);
+        if (appliedForce) {
+          // /clear 或回退完成后同步清理或重拉最新轮次 Diff，杜绝残留失效变更
+          void refreshTurnDiffs(true);
+        }
       } catch {
         // 静默容错，不阻塞主对话加载（保留挂起 force 标记供下次刷新重试）
       }
     },
-    [flowId, hostApi, sessionKey]
+    [flowId, hostApi, sessionKey, refreshTurnDiffs]
   );
 
   useEffect(() => {
     if (hostPhase === "connected" && flowId) {
       void refreshRuntimeV3State(false);
+      void refreshTurnDiffs(false);
     }
-  }, [hostPhase, flowId, refreshRuntimeV3State]);
+  }, [hostPhase, flowId, refreshRuntimeV3State, refreshTurnDiffs]);
 
   const hydrateAttachmentsForResend = useCallback(
     async (atts: ChatAttachment[]): Promise<ChatAttachment[]> => {
@@ -369,6 +453,7 @@ export function useFlowRuntimeV3Actions({
         availability.canStageRewind && req.kind === "undo" ? "stage" : "apply";
       const targetId = req.kind === "undo" ? req.targetTranscriptId : req.transcriptItemId;
 
+      storeSetQueueHeld(sessionKey, true);
       onBeforeRewind?.();
       setRewinding(true);
       try {
@@ -397,7 +482,7 @@ export function useFlowRuntimeV3Actions({
           return;
         }
 
-        storeSetQueuedMessages(sessionKey, []);
+        storeClearQueuedMessages(sessionKey);
         setPendingRewind(null);
 
         if (req.kind === "undo") {
@@ -484,6 +569,7 @@ export function useFlowRuntimeV3Actions({
   const handleCommitStagedRewind = useCallback(async () => {
     const staged = sessionSnap.stagedRewind;
     if (!staged || stagedRewindBusy) return;
+    storeSetQueueHeld(sessionKey, true);
     onBeforeRewind?.();
     setStagedRewindBusy(true);
     try {
@@ -493,7 +579,7 @@ export function useFlowRuntimeV3Actions({
         staged.revert_files,
         "commit"
       );
-      storeSetQueuedMessages(sessionKey, []);
+      storeClearQueuedMessages(sessionKey);
       await refreshRuntimeV3State(true);
       await onReloadSession();
       toast.ok(outcome.summary?.trim() || t("runtimeV3.rewind.commit"));
@@ -559,9 +645,117 @@ export function useFlowRuntimeV3Actions({
     [hostApi, flowId]
   );
 
+  const openTurnDiffDrawer = useCallback(() => {
+    if (!canShowTurnDiff) return;
+    setTurnDiffDrawerOpen(true);
+    void refreshTurnDiffs(false);
+  }, [canShowTurnDiff, refreshTurnDiffs]);
+
+  const closeTurnDiffDrawer = useCallback(() => {
+    setTurnDiffDrawerOpen(false);
+  }, []);
+
+  const toggleTurnDiffDrawer = useCallback(() => {
+    if (turnDiffDrawerOpen) {
+      setTurnDiffDrawerOpen(false);
+      return;
+    }
+    if (!canShowTurnDiff) return;
+    setTurnDiffDrawerOpen(true);
+    void refreshTurnDiffs(false);
+  }, [turnDiffDrawerOpen, canShowTurnDiff, refreshTurnDiffs]);
+
+  const handleResumeQueue = useCallback(() => {
+    storeSetQueueHeld(sessionKey, false);
+  }, [sessionKey]);
+
+  const handleClearQueue = useCallback(() => {
+    storeClearQueuedMessages(sessionKey);
+  }, [sessionKey]);
+
+  const handleReorderQueued = useCallback(
+    (id: string, direction: "up" | "down") => {
+      storeReorderQueuedMessage(sessionKey, id, direction);
+    },
+    [sessionKey]
+  );
+
+  const handleUpdateQueued = useCallback(
+    (id: string, nextText: string) => {
+      storeUpdateQueuedMessage(sessionKey, id, nextText);
+      if (getFlowSessionSnapshot(sessionKey).queuedMessages.length === 0) {
+        storeSetQueueHeld(sessionKey, false);
+      }
+    },
+    [sessionKey]
+  );
+
+  const handleRemoveQueued = useCallback(
+    (id: string) => {
+      storeSetQueuedMessages(sessionKey, (prev) => prev.filter((q) => q.id !== id));
+      if (getFlowSessionSnapshot(sessionKey).queuedMessages.length === 0) {
+        storeSetQueueHeld(sessionKey, false);
+      }
+    },
+    [sessionKey]
+  );
+
+  const handleEnqueueNativeFollowup = useCallback(
+    async (payload: { text: string; attachments: ChatAttachment[] }): Promise<boolean> => {
+      if (!flowId) return false;
+      const cleanText = payload.text.trim();
+      const uploads = toV3AttachmentUploads(payload.attachments);
+      if (!cleanText && uploads.length === 0) {
+        toast.warn("消息内容不能为空");
+        return false;
+      }
+      try {
+        await hostApi.enqueueNativeFollowup(flowId, cleanText, uploads);
+        if (mountedRef.current && activeSessionKeyRef.current === sessionKey) {
+          setNativeQueuedCount((prev) => prev + 1);
+        }
+        toast.ok(t("runtimeV3.queue.enqueueNative"));
+        return true;
+      } catch (err) {
+        toast.err(err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    },
+    [flowId, hostApi, sessionKey, t]
+  );
+
+  const handleConfigureQueue = useCallback(
+    async (payload: ConfigureQueuePayload) => {
+      if (!flowId || configuringQueue) return;
+      setConfiguringQueue(true);
+      try {
+        await hostApi.configureNativeQueue(
+          flowId,
+          payload.steeringMode ?? null,
+          payload.followupMode ?? null,
+          Boolean(payload.clear)
+        );
+        if (payload.clear && mountedRef.current && activeSessionKeyRef.current === sessionKey) {
+          setNativeQueuedCount(0);
+          toast.ok(t("runtimeV3.queue.clearRuntimeQueue"));
+        }
+        await refreshRuntimeV3State(false);
+      } catch (err) {
+        toast.err(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (mountedRef.current) {
+          setConfiguringQueue(false);
+        }
+      }
+    },
+    [flowId, configuringQueue, hostApi, sessionKey, refreshRuntimeV3State, t]
+  );
+
   return {
     activeCapabilities,
     availability,
+    canShowTurnDiff,
+    latestTurnDiffFileCount,
     checkpointGateMap,
     compacting,
     togglingAutoCompaction,
@@ -570,7 +764,12 @@ export function useFlowRuntimeV3Actions({
     stagedRewindBusy,
     sideQuestionOpen,
     sideQuestionInitial,
+    turnDiffDrawerOpen,
+    turnDiffsLoading,
+    configuringQueue,
+    nativeQueuedCount,
     refreshRuntimeV3State,
+    refreshTurnDiffs,
     handleCompactSession,
     handleToggleAutoCompaction,
     requestUndoAssistantTurn,
@@ -584,5 +783,15 @@ export function useFlowRuntimeV3Actions({
     closeSideQuestion,
     toggleSideQuestion,
     submitSideQuestion,
+    openTurnDiffDrawer,
+    closeTurnDiffDrawer,
+    toggleTurnDiffDrawer,
+    handleResumeQueue,
+    handleClearQueue,
+    handleReorderQueued,
+    handleUpdateQueued,
+    handleRemoveQueued,
+    handleEnqueueNativeFollowup,
+    handleConfigureQueue,
   };
 }

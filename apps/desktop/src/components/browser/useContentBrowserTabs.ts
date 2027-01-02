@@ -4,11 +4,12 @@ import { api } from "../../api";
 import { LOCAL_HOST_ID, type HostId } from "../../types";
 import type { ContentBrowserTab } from "./browserTypes";
 
-export type BrowserCoreTabKind = "canvas" | "artifacts" | "files" | "terminal";
+export type BrowserCoreTabKind = "canvas" | "artifacts" | "diff" | "files" | "terminal";
 
 const CORE_TAB_TITLES: Record<BrowserCoreTabKind, string> = {
   canvas: "画布",
   artifacts: "交付件",
+  diff: "变更",
   files: "文件",
   terminal: "终端",
 };

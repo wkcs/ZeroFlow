@@ -46,8 +46,10 @@ import { ChatComposer, type QuotedInsertionPayload } from "../components/chat/Ch
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
 import { MessagesTimeline } from "../components/chat/MessagesTimeline";
 import { RewindConfirmModal } from "../components/chat/RewindConfirmModal";
+import { shouldAutoDrainQueuedMessages } from "../components/chat/runtimeV3Capabilities";
 import { SideQuestionPopover } from "../components/chat/SideQuestionPopover";
 import { SubagentDetailDrawer } from "../components/chat/SubagentDetailDrawer";
+import { TurnDiffSheet } from "../components/chat/TurnDiffSheet";
 import { useFlowRuntimeV3Actions } from "../components/chat/useFlowRuntimeV3Actions";
 import { useFlowSubagents } from "../components/chat/useFlowSubagents";
 import {
@@ -74,6 +76,8 @@ import {
   setOptimisticHuman as storeSetOptimisticHuman,
   setOrchestratorLiveTurn,
   setQueuedMessages as storeSetQueuedMessages,
+  storeClearQueuedMessages,
+  storeSetQueueHeld,
   useFlowRuntimeSelection,
   useFlowSession,
 } from "../components/chat/flowSessionStore";
@@ -214,6 +218,7 @@ export function FlowDetailView({
   const optimisticHumanEntry = sessionSnap.optimisticHuman;
   const isSending = sessionSnap.sending;
   const queuedMessages = sessionSnap.queuedMessages;
+  const queueHeld = sessionSnap.queueHeld;
 
   const [orchMessages, setOrchMessages] = useState<TranscriptItemRecord[]>(
     () => getFlowSessionSnapshot(sessionKey).cachedMessages
@@ -263,17 +268,16 @@ export function FlowDetailView({
   const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
   const isTurnBusyForHook = Boolean(liveTurn) || Boolean(detail?.orchestrator_busy) || isSending;
   const openArtifactsForSlashRef = useRef<() => void>(() => {});
+  const openTurnDiffForSlashRef = useRef<() => void>(() => {});
   const composerAnchorRef = useRef<HTMLDivElement | null>(null);
   const loadAllRef = useRef<() => Promise<void>>(async () => {});
   const sendChatRef = useRef<(payload: { text: string; attachments: ChatAttachment[] }) => Promise<void>>(async () => {});
-  const interruptedByUserRef = useRef(false);
   const v3Actions = useFlowRuntimeV3Actions({
     hostId, hostApi, hostPhase, workspaceId, flowId, sessionKey,
-    runtimeConfigs, runtimeChoice, sessionSnap,
+    runtimeConfigs, runtimeChoice, sessionSnap, isBusy: isTurnBusyForHook,
     onReloadSession: () => loadAllRef.current(),
     onRestoreDraft: setRestoredDraft,
     onResendEdited: (payload) => sendChatRef.current(payload),
-    onBeforeRewind: () => { interruptedByUserRef.current = true; },
     onFlowForked,
   });
   const {
@@ -296,10 +300,12 @@ export function FlowDetailView({
     isBusy: isTurnBusyForHook,
     capabilities: v3Actions.activeCapabilities,
     hasNativeSession: sessionSnap.hasNativeSession,
+    hasTurnDiffs: sessionSnap.turnDiffs.length > 0,
     onPluginCommandResult: setPluginCmdResult,
     onOpenArtifacts: () => openArtifactsForSlashRef.current(),
     onCompactSession: v3Actions.handleCompactSession,
     onOpenSideQuestion: v3Actions.openSideQuestion,
+    onOpenTurnDiff: () => openTurnDiffForSlashRef.current(),
     onBeforeExecutePlugin: () => Boolean(detailRef.current),
   });
 
@@ -418,13 +424,18 @@ export function FlowDetailView({
     return new Set(artifacts.map((a) => a.artifact_key)).size;
   }, []);
 
-  // 打开或聚焦核心内容浏览器标签（画布 / 交付件 / 文件 / 终端）
+  // 打开或聚焦核心内容浏览器标签（画布 / 交付件 / 变更 / 文件 / 终端）
   const openCoreBrowserTab = useCallback(
-    (kind: "canvas" | "artifacts" | "files" | "terminal") => {
+    (kind: "canvas" | "artifacts" | "diff" | "files" | "terminal") => {
+      if (kind === "diff") {
+        if (!v3Actions.canShowTurnDiff) return;
+        void v3Actions.refreshTurnDiffs(false);
+      }
       const id = `core:${kind}`;
       const titleMap: Record<typeof kind, string> = {
         canvas: "画布",
         artifacts: "交付件",
+        diff: "变更",
         files: "文件",
         terminal: "终端",
       };
@@ -436,14 +447,17 @@ export function FlowDetailView({
             ? { id, kind, title: titleMap[kind], sessionId: `term:${hostId}:${flowId}:1` }
             : kind === "artifacts"
             ? { id, kind, title: titleMap[kind], count: getArtifactGroupCount() }
+            : kind === "diff"
+            ? { id, kind, title: titleMap[kind], count: v3Actions.latestTurnDiffFileCount }
             : { id, kind, title: titleMap[kind] };
         return [...prev, created];
       });
       setActiveBrowserTabId(id);
     },
-    [hostId, flowId, getArtifactGroupCount]
+    [hostId, flowId, getArtifactGroupCount, v3Actions.canShowTurnDiff, v3Actions.latestTurnDiffFileCount, v3Actions.refreshTurnDiffs]
   );
   openArtifactsForSlashRef.current = () => openCoreBrowserTab("artifacts");
+  openTurnDiffForSlashRef.current = () => openCoreBrowserTab("diff");
 
   // 打开独立节点对话轨迹标签页（一条轨迹一个标签页，同节点复用并聚焦）
   const openNodeTraceTab = useCallback((nodeKey: string) => {
@@ -605,12 +619,15 @@ export function FlowDetailView({
     (
       newTabId: string,
       target:
-        | { mode: "core"; kind: "canvas" | "artifacts" | "files" | "terminal" }
+        | { mode: "core"; kind: "canvas" | "artifacts" | "diff" | "files" | "terminal" }
         | { mode: "trace"; nodeKey: string }
         | { mode: "file"; filePath: string; relPath: string }
         | { mode: "plugin"; pluginName: string; slotId: string; title: string }
     ) => {
       if (target.mode === "core") {
+        if (target.kind === "diff") {
+          void v3Actions.refreshTurnDiffs(false);
+        }
         const existingId = `core:${target.kind}`;
         const hasExisting = browserTabs.some((t) => t.id === existingId);
         if (hasExisting) {
@@ -621,6 +638,7 @@ export function FlowDetailView({
         const titleMap = {
           canvas: "画布",
           artifacts: "交付件",
+          diff: "变更",
           files: "文件",
           terminal: "终端",
         };
@@ -638,6 +656,13 @@ export function FlowDetailView({
                 kind: "artifacts",
                 title: titleMap[target.kind],
                 count: getArtifactGroupCount(),
+              }
+            : target.kind === "diff"
+            ? {
+                id: existingId,
+                kind: "diff",
+                title: titleMap[target.kind],
+                count: v3Actions.latestTurnDiffFileCount,
               }
             : { id: existingId, kind: target.kind, title: titleMap[target.kind] };
         setBrowserTabs((prev) => prev.map((t) => (t.id === newTabId ? created : t)));
@@ -718,7 +743,7 @@ export function FlowDetailView({
       );
       setActiveBrowserTabId(fileTabId);
     },
-    [browserTabs, hostId, flowId, getArtifactGroupCount]
+    [browserTabs, hostId, flowId, getArtifactGroupCount, v3Actions.latestTurnDiffFileCount, v3Actions.refreshTurnDiffs]
   );
 
   // 快捷键 1 / 2 / 3 / 4 / 5 快速切换右侧浏览器：画布 / 轨迹 / 交付件 / 文件 / 终端
@@ -1048,7 +1073,7 @@ export function FlowDetailView({
       attachments: ChatAttachment[];
       slashCommand?: string;
     }) => {
-      interruptedByUserRef.current = false;
+      storeSetQueueHeld(sessionKey, false);
       const cleanMessage = (text || (slashCommand ?? "")).trim();
       const uploads = toAttachmentUploads(attachments);
       const anchorId = latestTranscriptId(orchMessages);
@@ -1272,26 +1297,28 @@ export function FlowDetailView({
   const isOrchestratorBusy =
     isOrchestratorTurnBusy || runningChildNodes.length > 0;
 
-  // 当前总编排轮次空闲且非用户主动暂停时，自动取出待发送队列中的下一条追加消息并发送
+  // 当前总编排轮次空闲且非 `queueHeld` 暂停态时，自动取出待发送队列中的下一条追加消息并发送
   // （不依赖 wasBusy 边沿触发，也不被后台子节点长时间阻塞，避免追加消息在状态切换瞬间卡死队列）
   useEffect(() => {
     prevBusyRef.current = isOrchestratorBusy;
     if (
-      !isOrchestratorTurnBusy &&
-      !isSending &&
-      queuedMessages.length > 0 &&
-      !interruptedByUserRef.current
+      shouldAutoDrainQueuedMessages({
+        isBusy: isOrchestratorTurnBusy,
+        isSending,
+        queueHeld,
+        queuedCount: queuedMessages.length,
+      })
     ) {
       const [nextItem, ...rest] = queuedMessages;
       storeSetQueuedMessages(sessionKey, rest);
       void handleSendChat({ text: nextItem.text, attachments: nextItem.attachments });
     }
-  }, [sessionKey, isOrchestratorBusy, isOrchestratorTurnBusy, isSending, queuedMessages, handleSendChat]);
+  }, [sessionKey, isOrchestratorBusy, isOrchestratorTurnBusy, isSending, queuedMessages, queueHeld, handleSendChat]);
 
   const handleInterrupt = async (force = false) => {
     if (!force && stoppingRef.current) return;
     stoppingRef.current = true;
-    interruptedByUserRef.current = true;
+    storeSetQueueHeld(sessionKey, true);
     try {
       const interruptedNodes = await hostApi.interruptOrchestrator(workspaceId, flowId, force);
       clearAllLiveTurns(sessionKey);
@@ -1316,7 +1343,7 @@ export function FlowDetailView({
 
   const handleQueueMessage = (payload: { text: string; attachments: ChatAttachment[] }) => {
     // 用户主动追加新消息时清除暂停抑制标记，确保本轮结束后可正常发送
-    interruptedByUserRef.current = false;
+    storeSetQueueHeld(sessionKey, false);
     storeSetQueuedMessages(sessionKey, (prev) => [
       ...prev,
       {
@@ -1329,7 +1356,7 @@ export function FlowDetailView({
   };
 
   const handleSteerMessage = async (payload: { text: string; attachments: ChatAttachment[] }) => {
-    interruptedByUserRef.current = false;
+    storeSetQueueHeld(sessionKey, false);
     if (!isOrchestratorTurnBusy) {
       await handleSendChat(payload);
       return;
@@ -1493,7 +1520,7 @@ export function FlowDetailView({
     if (!detail) return;
     try {
       await hostApi.clearOrchestratorSession(workspaceId, flowId);
-      storeSetQueuedMessages(sessionKey, []);
+      storeClearQueuedMessages(sessionKey);
       await v3Actions.refreshRuntimeV3State(true);
       await loadAll();
       toast.ok("已开启新会话，后续消息将使用全新运行时上下文");
@@ -1520,21 +1547,34 @@ export function FlowDetailView({
     });
   }, [detail?.artifacts]);
 
-  // 同步交付件总数角标到浏览器“交付件”标签上
+  // 同步交付件与原生变更计数角标（不支持原生 Diff 且无历史记录时自动关闭残留 diff 标签）
   useEffect(() => {
     const count = groupedArtifacts.length;
+    const diffCount = v3Actions.latestTurnDiffFileCount;
     setBrowserTabs((prev) => {
       let changed = false;
-      const next = prev.map((t) => {
+      const next: ContentBrowserTab[] = [];
+      for (const t of prev) {
+        if (t.id === "core:diff" && !v3Actions.canShowTurnDiff) {
+          changed = true;
+          continue;
+        }
         if (t.id === "core:artifacts" && t.count !== count) {
           changed = true;
-          return { ...t, count };
+          next.push({ ...t, count });
+        } else if (t.id === "core:diff" && t.count !== diffCount) {
+          changed = true;
+          next.push({ ...t, count: diffCount });
+        } else {
+          next.push(t);
         }
-        return t;
-      });
+      }
+      if (changed && activeBrowserTabId === "core:diff" && !v3Actions.canShowTurnDiff) {
+        setActiveBrowserTabId(next[0]?.id ?? "core:canvas");
+      }
       return changed ? next : prev;
     });
-  }, [groupedArtifacts.length]);
+  }, [groupedArtifacts.length, v3Actions.canShowTurnDiff, v3Actions.latestTurnDiffFileCount, activeBrowserTabId]);
 
   const modalArtifactGroup = useMemo(() => {
     if (!artifactModalTarget) return null;
@@ -1899,14 +1939,18 @@ export function FlowDetailView({
             isBusy={isOrchestratorBusy}
             activeNodes={runningChildNodeItems}
             onClickActiveNode={openNodeTraceTab}
-            queuedMessages={queuedMessages}
+            queuedMessages={queuedMessages} queueHeld={queueHeld}
             onInterrupt={(force) => handleInterrupt(force)}
             onQueueMessage={handleQueueMessage}
             onSteerMessage={handleSteerMessage}
-            onRemoveQueued={(id) =>
-              storeSetQueuedMessages(sessionKey, (prev) => prev.filter((q) => q.id !== id))
-            }
+            onRemoveQueued={v3Actions.handleRemoveQueued}
             onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
+            onResumeQueue={v3Actions.handleResumeQueue} onClearQueue={v3Actions.handleClearQueue}
+            onReorderQueued={v3Actions.handleReorderQueued} onUpdateQueued={v3Actions.handleUpdateQueued}
+            onEnqueueNativeFollowup={v3Actions.handleEnqueueNativeFollowup} onConfigureQueue={v3Actions.handleConfigureQueue}
+            configuringQueue={v3Actions.configuringQueue} nativeQueuedCount={v3Actions.nativeQueuedCount}
+            canShowTurnDiff={v3Actions.canShowTurnDiff} turnDiffOpen={browserOpen && activeBrowserTabId === "core:diff"}
+            turnDiffCount={v3Actions.latestTurnDiffFileCount} onOpenTurnDiff={() => openCoreBrowserTab("diff")}
             draftKey={`flow:${sessionKey}`}
             showHandoffPicker={willSwitchRuntime}
             handoffMode={handoffMode}
@@ -2274,6 +2318,16 @@ export function FlowDetailView({
         );
       }
 
+      case "diff":
+        return (
+          <TurnDiffSheet
+            variant="tab"
+            turnDiffs={sessionSnap.turnDiffs}
+            loading={v3Actions.turnDiffsLoading}
+            onRefresh={() => v3Actions.refreshTurnDiffs(false)}
+          />
+        );
+
       case "files":
         return (
           <WorkspaceFileTreePane
@@ -2357,6 +2411,12 @@ export function FlowDetailView({
             hostId={hostId}
             rootPath={effectiveRootPath}
             artifactCount={groupedArtifacts.length}
+            turnDiffCount={v3Actions.latestTurnDiffFileCount}
+            coreTabKinds={
+              v3Actions.canShowTurnDiff
+                ? ["canvas", "artifacts", "diff", "files", "terminal"]
+                : ["canvas", "artifacts", "files", "terminal"]
+            }
             traceNodes={traceNodes}
             pluginDrawerSlots={pluginDrawerSlots}
             onOpenCoreTab={(kind) =>

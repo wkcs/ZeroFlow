@@ -9,6 +9,7 @@
  */
 
 import type { RewindSupport, RuntimeCapability, SideQuestionMode } from "../../types";
+import { extractSlashCommandName } from "./composerSlashSearch";
 
 export type ContextRingLevel = "normal" | "warn" | "danger";
 
@@ -51,6 +52,12 @@ export interface TimelineActionAvailability {
   canCompactWithInstructions: boolean;
   canToggleAutoCompaction: boolean;
   canViewTurnDiff: boolean;
+  /** Phase 3A：运行时是否支持轮次中途插话（`steering !== "none"`） */
+  canSteer: boolean;
+  /** Phase 3A：运行时是否支持原生跟进队列直通（`supports_native_followup_queue`） */
+  canNativeFollowup: boolean;
+  /** Phase 3A：运行时是否支持配置队列投放模式与清空（`supports_queue_mode`） */
+  canConfigureQueueMode: boolean;
   /** 校验指定对话记录（及同轮回退备选记录）是否具备可执行的原生回滚锚点 */
   canRewindTranscript: (transcriptId: number, fallbackTranscriptId?: number | null) => boolean;
   /** 校验指定对话记录是否具备可执行的原生分叉条件 */
@@ -94,6 +101,9 @@ export function resolveTimelineActionAvailability(
     canCompact && Boolean(capabilities?.supports_compact_instructions);
   const canToggleAutoCompaction = Boolean(capabilities?.supports_auto_compaction_toggle);
   const canViewTurnDiff = Boolean(capabilities?.supports_turn_diff);
+  const canSteer = (capabilities?.steering ?? "none") !== "none";
+  const canNativeFollowup = Boolean(capabilities?.supports_native_followup_queue);
+  const canConfigureQueueMode = Boolean(capabilities?.supports_queue_mode);
 
   const hasCheckpointMap =
     checkpointByTranscriptId !== undefined && checkpointByTranscriptId !== null;
@@ -142,6 +152,9 @@ export function resolveTimelineActionAvailability(
     canCompactWithInstructions,
     canToggleAutoCompaction,
     canViewTurnDiff,
+    canSteer,
+    canNativeFollowup,
+    canConfigureQueueMode,
     canRewindTranscript,
     canForkTranscript,
   };
@@ -484,4 +497,52 @@ export function createStickyForceTracker(): StickyForceTracker {
       pendingForce = false;
     },
   };
+}
+
+/**
+ * 诚实判定是否应展示原生轮次变更（Turn Diff）入口：
+ * 仅在活跃运行时原生支持 `supports_turn_diff`，或当前会话已存有运行时上报的历史 `turnDiffs` 时返回 `true`。
+ */
+export function shouldShowTurnDiffEntry(
+  capabilities: Partial<RuntimeCapability> | null | undefined,
+  turnDiffsCount: number
+): boolean {
+  return Boolean(capabilities?.supports_turn_diff) || turnDiffsCount > 0;
+}
+
+/**
+ * 判定当前空闲轮次是否应自动消费本地待发队列中的下一条消息：
+ * 只要会话处于 `queueHeld === true`（用户点击停止后挂起）或仍忙碌/发送中，一律禁止自动放行。
+ */
+export function shouldAutoDrainQueuedMessages(params: {
+  isBusy: boolean;
+  isSending: boolean;
+  queueHeld: boolean;
+  queuedCount: number;
+}): boolean {
+  return !params.isBusy && !params.isSending && !params.queueHeld && params.queuedCount > 0;
+}
+
+/**
+ * 判定队列中某条草稿是否允许展示「立即插话（Steer）」按钮：
+ * 必须同时满足当前运行中、活跃运行时 `steering !== "none"` 且内容不是斜杠命令。
+ */
+export function canPromoteQueuedItemToSteer(params: {
+  isBusy: boolean;
+  canSteer: boolean;
+  text: string;
+}): boolean {
+  return params.isBusy && params.canSteer && extractSlashCommandName(params.text) === null;
+}
+
+/**
+ * 判定忙碌态提交的普通消息是否应直通运行时原生 follow-up 队列（`enqueue_native_followup`）。
+ */
+export function shouldRouteSubmitToNativeFollowup(params: {
+  isBusy: boolean;
+  isSending: boolean;
+  canNativeFollowup: boolean;
+  isSlash: boolean;
+}): boolean {
+  return (params.isBusy || params.isSending) && params.canNativeFollowup && !params.isSlash;
 }

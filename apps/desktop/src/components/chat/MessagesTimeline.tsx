@@ -33,7 +33,14 @@ import {
   Undo2,
   Wrench,
 } from "lucide-react";
+import { useI18n } from "../../i18n";
 import { formatShortcut, matchesShortcut } from "../../platform";
+import {
+  isElementNearBottom,
+  selectThinkingRenderMode,
+  STREAM_THINKING_THROTTLE_MS,
+  useThrottledValue,
+} from "../../utils/thinkingRender";
 import {
   LOCAL_HOST_ID,
   type HostId,
@@ -409,9 +416,14 @@ function ThinkingTimelineRow({
   content: string;
   isActiveStreaming?: boolean;
 }) {
+  const { t } = useI18n();
   const onBeforeToggle = useContext(TimelineDisclosureContext);
   const [expanded, setExpanded] = useState(isActiveStreaming);
+  const [unbounded, setUnbounded] = useState(false);
+  const [isOverflowing, setIsOverflowing] = useState(false);
   const userToggledRef = useRef(false);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const nearBottomRef = useRef(true);
 
   useEffect(() => {
     if (!userToggledRef.current) {
@@ -419,8 +431,42 @@ function ThinkingTimelineRow({
     }
   }, [isActiveStreaming]);
 
-  const preview = useMemo(() => extractThinkingPreview(content), [content]);
-  const normalizedMd = useMemo(() => normalizeThinkingMarkdown(content), [content]);
+  const throttledContent = useThrottledValue(
+    content,
+    STREAM_THINKING_THROTTLE_MS,
+    isActiveStreaming
+  );
+  const effectiveContent = isActiveStreaming ? throttledContent : content;
+  const renderPlan = useMemo(
+    () => selectThinkingRenderMode(effectiveContent, isActiveStreaming, unbounded),
+    [effectiveContent, isActiveStreaming, unbounded]
+  );
+
+  const preview = useMemo(() => extractThinkingPreview(effectiveContent), [effectiveContent]);
+  const normalizedMd = useMemo(
+    () =>
+      renderPlan.mode === "plain-tail" ? "" : normalizeThinkingMarkdown(renderPlan.displayText),
+    [renderPlan.mode, renderPlan.displayText]
+  );
+
+  useEffect(() => {
+    if (!expanded) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    if (!unbounded) {
+      setIsOverflowing(el.scrollHeight > el.clientHeight + 2);
+      if (isActiveStreaming && nearBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+      }
+    }
+  }, [expanded, isActiveStreaming, renderPlan.displayText, unbounded]);
+
+  const hasRenderableBody =
+    renderPlan.mode === "plain-tail"
+      ? Boolean(renderPlan.displayText.trim())
+      : Boolean(normalizedMd);
+  const showExpandToggle =
+    !isActiveStreaming && (unbounded || isOverflowing || renderPlan.mode === "markdown-truncated");
 
   return (
     <div className="zf-tl-entry">
@@ -430,7 +476,13 @@ function ThinkingTimelineRow({
         onClick={(e) => {
           onBeforeToggle?.(e.currentTarget);
           userToggledRef.current = true;
-          setExpanded((prev) => !prev);
+          setExpanded((prev) => {
+            const next = !prev;
+            if (next && isActiveStreaming) {
+              nearBottomRef.current = true;
+            }
+            return next;
+          });
         }}
       >
         <span className="zf-tl-entry-icon">
@@ -452,9 +504,47 @@ function ThinkingTimelineRow({
         </span>
       </button>
 
-      {expanded && normalizedMd && (
-        <div className="zf-tl-thinking-expanded">
-          <MarkdownContent content={normalizedMd} compact />
+      {expanded && hasRenderableBody && (
+        <div className="zf-tl-thinking-wrap">
+          {renderPlan.mode === "plain-tail" && (
+            <div className="zf-tl-thinking-tail-note" role="status">
+              {t("runtimeV3.thinking.streamingTailNotice")}
+            </div>
+          )}
+          <div
+            ref={scrollRef}
+            className={`zf-tl-thinking-expanded ${unbounded ? "is-unbounded" : ""}`.trim()}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              nearBottomRef.current = isElementNearBottom(
+                el.scrollTop,
+                el.clientHeight,
+                el.scrollHeight
+              );
+            }}
+          >
+            {renderPlan.mode === "plain-tail" ? (
+              <div className="zf-tl-thinking-plain">{renderPlan.displayText}</div>
+            ) : (
+              <MarkdownContent content={normalizedMd} compact />
+            )}
+          </div>
+          {showExpandToggle && (
+            <div className="zf-tl-thinking-footer">
+              <button
+                type="button"
+                className="zf-tl-thinking-toggle-btn"
+                onClick={(e) => {
+                  onBeforeToggle?.(e.currentTarget);
+                  setUnbounded((prev) => !prev);
+                }}
+              >
+                {unbounded
+                  ? t("runtimeV3.thinking.collapse")
+                  : t("runtimeV3.thinking.expandFull")}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

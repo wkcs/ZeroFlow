@@ -240,7 +240,7 @@ function buildFileDiff(path: string, operation: EditFileOperation, lines: EditDi
 }
 
 /** 解析标准 Unified Diff（支持多文件 diff --git 或单文件 hunk） */
-function parseUnifiedDiffToFiles(diffText: string, fallbackPath: string, fallbackOp: EditFileOperation): EditFileDiff[] {
+export function parseUnifiedDiffToFiles(diffText: string, fallbackPath: string, fallbackOp: EditFileOperation): EditFileDiff[] {
   const lines = diffText.replace(/\r\n/g, "\n").split("\n");
   const files: EditFileDiff[] = [];
   let currentPath = fallbackPath;
