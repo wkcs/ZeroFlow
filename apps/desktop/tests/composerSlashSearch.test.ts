@@ -8,6 +8,8 @@ import {
   searchSlashMenuItems,
 } from "../src/components/chat/composerSlashSearch";
 import { executeSlashCommandWithPriority } from "../src/components/chat/useFlowModelAndSlash";
+import { en } from "../src/i18n/messages/en";
+import type { MessageKey } from "../src/i18n/messages/zh-Hans";
 import type {
   IndexedCommand,
   RuntimeCapability,
@@ -665,5 +667,110 @@ describe("composerSlashSearch Phase 3A 能力门控与斜杠拦截", () => {
     expect(handledNotReady).toBe(true);
     expect(diffOpened).toBe(1);
     expect(warns.length).toBe(1);
+  });
+
+  test("executeSlashCommandWithPriority 注入英文翻译器时全部门控与执行提示均输出英文且无硬编码中文", async () => {
+    const warns: string[] = [];
+    const infos: string[] = [];
+    const oks: string[] = [];
+    const enT = (key: MessageKey, params?: Record<string, string | number>) => {
+      const tpl = en[key];
+      if (!params) return tpl;
+      return tpl.replace(/\{(\w+)\}/g, (_, k: string) =>
+        params[k] !== undefined ? String(params[k]) : `{${k}}`
+      );
+    };
+    const fakeHostApi = {
+      compactOrchestratorSession: async () => {},
+      executePluginCommand: async () => ({
+        command: "/hello",
+        output: "",
+        exit_code: 0,
+      }),
+    };
+
+    await executeSlashCommandWithPriority({
+      cmd: { command: "/compact", label: "/compact", description: "" },
+      args: "",
+      flowId: "flow-en",
+      workspaceId: "ws-1",
+      flowScope: "plain",
+      capabilities: dshCaps,
+      mergedProviderCommands: [],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      t: enT,
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: (m) => oks.push(m),
+      notifyErr: () => {},
+      notifyInfo: (m) => infos.push(m),
+    });
+
+    await executeSlashCommandWithPriority({
+      cmd: { command: "/btw", label: "/btw", description: "" },
+      args: "",
+      flowId: "flow-en",
+      workspaceId: "ws-1",
+      flowScope: "plain",
+      capabilities: claudeCaps,
+      hasNativeSession: true,
+      mergedProviderCommands: [],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      t: enT,
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: (m) => oks.push(m),
+      notifyErr: () => {},
+      notifyInfo: (m) => infos.push(m),
+    });
+
+    await executeSlashCommandWithPriority({
+      cmd: { command: "/diff", label: "/diff", description: "" },
+      args: "",
+      flowId: "flow-en",
+      workspaceId: "ws-1",
+      flowScope: "plain",
+      capabilities: dshCaps,
+      hasTurnDiffs: false,
+      mergedProviderCommands: [],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      t: enT,
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: (m) => oks.push(m),
+      notifyErr: () => {},
+      notifyInfo: (m) => infos.push(m),
+    });
+
+    await executeSlashCommandWithPriority({
+      cmd: { command: "/hello", label: "/hello", description: "" },
+      args: "",
+      flowId: "flow-en",
+      workspaceId: "ws-1",
+      flowScope: "plain",
+      capabilities: claudeCaps,
+      mergedProviderCommands: [],
+      pluginCommands: [makePluginCmd("/hello", "Hello plugin")],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      t: enT,
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: (m) => oks.push(m),
+      notifyErr: () => {},
+      notifyInfo: (m) => infos.push(m),
+    });
+
+    expect(warns).toEqual([
+      en["runtimeV3.slash.compactUnsupported"],
+      en["runtimeV3.slash.turnDiffUnsupported"],
+    ]);
+    expect(infos).toEqual([en["runtimeV3.slash.sideQuestionNotReady"]]);
+    expect(oks).toEqual(["Executed plugin command /hello"]);
+    for (const msg of [...warns, ...infos, ...oks]) {
+      expect(/[\u4e00-\u9fff]/.test(msg)).toBe(false);
+    }
   });
 });

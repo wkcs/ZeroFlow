@@ -1716,7 +1716,7 @@ impl AcpWarmSession {
         self.core.permission_modes.lock().await.clone()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn core_for_test(&self) -> &Arc<AcpWarmCore> {
         &self.core
     }

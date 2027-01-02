@@ -203,13 +203,14 @@ impl SharedSessionLease {
     }
 
     async fn release(mut self) {
-        if let Some((sess, _res)) = self.ephemeral_cleanup.take() {
+        if let Some((sess, _res)) = self.ephemeral_cleanup.as_ref() {
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 sess.close(InvokeOpts::default()),
             )
             .await;
         }
+        self.ephemeral_cleanup = None;
     }
 }
 
@@ -1427,20 +1428,26 @@ impl OrchestratorService {
                     .filter_map(|item| clean_opt(item.runtime_id.as_deref()))
                     .collect();
 
+                // 同时收集 turn_id 与 checkpoint_id（如 Codex 服务端 turnId 存于 checkpoint_id），
+                // 确保保留轮次受保护且失效轮次 diff 被精准清理。
                 let retained_turn_ids: HashSet<String> = all_items
                     .iter()
                     .filter(|item| item.id < delete_from_id)
                     .filter_map(extract_checkpoint_from_item)
-                    .map(|cp| cp.turn_id)
-                    .filter(|t| !t.trim().is_empty())
+                    .flat_map(|cp| [cp.turn_id, cp.checkpoint_id])
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
                     .collect();
 
                 let deleted_turn_ids: Vec<String> = all_items
                     .iter()
                     .filter(|item| item.id >= delete_from_id)
                     .filter_map(extract_checkpoint_from_item)
-                    .map(|cp| cp.turn_id)
-                    .filter(|t| !t.trim().is_empty() && !retained_turn_ids.contains(t))
+                    .flat_map(|cp| [cp.turn_id, cp.checkpoint_id])
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty() && !retained_turn_ids.contains(t))
+                    .collect::<HashSet<_>>()
+                    .into_iter()
                     .collect();
 
                 let earliest_deleted_ts = all_items
@@ -1849,8 +1856,10 @@ impl OrchestratorService {
             last_copied_transcript_id = copied.id;
         }
 
-        // 将新分叉出的厂商原生 session_id 写入新 Flow 的 session_runtime_binding，开局即可原生续聊
+        // 将新分叉出的厂商原生 session_id 写入新 Flow 的 session_runtime_binding，开局即可原生续聊；
+        // 从历史轮次分叉时清空旧末尾的 context_usage 与 last_input_tokens，避免新分支展示陈旧用量。
         let src_handle = ctx.binding.as_ref().and_then(|b| b.handles.get(rt_id));
+        let inherit_usage = !has_later_turns;
         let mut new_handles = BTreeMap::new();
         new_handles.insert(
             rt_id.to_string(),
@@ -1859,10 +1868,14 @@ impl OrchestratorService {
                 synced_transcript_id: last_copied_transcript_id,
                 model_id: ctx.model_id.clone(),
                 bound_at: now.clone(),
-                last_input_tokens: src_handle.and_then(|h| h.last_input_tokens),
+                last_input_tokens: inherit_usage
+                    .then(|| src_handle.and_then(|h| h.last_input_tokens))
+                    .flatten(),
                 account_fingerprint: src_handle.and_then(|h| h.account_fingerprint.clone()),
                 agent_id: src_handle.and_then(|h| h.agent_id.clone()),
-                context_usage: src_handle.and_then(|h| h.context_usage.clone()),
+                context_usage: inherit_usage
+                    .then(|| src_handle.and_then(|h| h.context_usage.clone()))
+                    .flatten(),
                 auto_compaction_enabled: src_handle.and_then(|h| h.auto_compaction_enabled),
                 queue_steering_mode: src_handle.and_then(|h| h.queue_steering_mode.clone()),
                 queue_followup_mode: src_handle.and_then(|h| h.queue_followup_mode.clone()),

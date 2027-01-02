@@ -246,8 +246,34 @@ const BREAKDOWN_LABELS: Record<string, string> = {
   other: "Other",
 };
 
+const NON_TOKEN_BREAKDOWN_KEYS = new Set([
+  "cost",
+  "cost_usd",
+  "costusd",
+  "total_cost",
+  "totalcost",
+  "currency",
+  "amount",
+  "usd",
+  "price",
+]);
+
+function normalizeBreakdownKey(rawKey: string): string {
+  return rawKey
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+}
+
+function isNonTokenBreakdownKey(rawKey: string): boolean {
+  const norm = normalizeBreakdownKey(rawKey);
+  if (!norm) return true;
+  return NON_TOKEN_BREAKDOWN_KEYS.has(norm) || NON_TOKEN_BREAKDOWN_KEYS.has(norm.replace(/_/g, ""));
+}
+
 function resolveBreakdownLabel(rawKey: string): string {
-  const norm = rawKey.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  const norm = normalizeBreakdownKey(rawKey);
   if (BREAKDOWN_LABELS[norm]) return BREAKDOWN_LABELS[norm];
   return rawKey.trim();
 }
@@ -272,8 +298,12 @@ export function parseContextBreakdown(breakdownJson?: string | null): ContextBre
   const entries: ContextBreakdownEntry[] = [];
   const collectObject = (obj: Record<string, unknown>) => {
     for (const [key, val] of Object.entries(obj)) {
-      if (typeof val === "number" && Number.isFinite(val) && val > 0) {
-        entries.push({ key, label: resolveBreakdownLabel(key), tokens: Math.round(val) });
+      if (isNonTokenBreakdownKey(key)) continue;
+      if (typeof val === "number" && Number.isFinite(val)) {
+        const tokens = Math.round(val);
+        if (tokens > 0) {
+          entries.push({ key, label: resolveBreakdownLabel(key), tokens });
+        }
       }
     }
   };
@@ -290,6 +320,7 @@ export function parseContextBreakdown(breakdownJson?: string | null): ContextBre
             : typeof rec.key === "string"
               ? rec.key
               : "";
+      if (isNonTokenBreakdownKey(rawKey)) continue;
       const rawVal =
         typeof rec.tokens === "number"
           ? rec.tokens
@@ -298,11 +329,12 @@ export function parseContextBreakdown(breakdownJson?: string | null): ContextBre
             : typeof rec.value === "number"
               ? rec.value
               : 0;
-      if (rawKey.trim() && Number.isFinite(rawVal) && rawVal > 0) {
+      const tokens = Number.isFinite(rawVal) ? Math.round(rawVal) : 0;
+      if (rawKey.trim() && tokens > 0) {
         entries.push({
           key: rawKey.trim(),
           label: resolveBreakdownLabel(rawKey),
-          tokens: Math.round(rawVal),
+          tokens,
         });
       }
     }

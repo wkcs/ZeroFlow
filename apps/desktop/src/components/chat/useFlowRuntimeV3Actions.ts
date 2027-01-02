@@ -496,7 +496,7 @@ export function useFlowRuntimeV3Actions({
           toast.ok(
             outcome.summary?.trim() ||
               (outcome.deleted_transcript_count > 0
-                ? `已回退对话状态（移除 ${outcome.deleted_transcript_count} 条记录）`
+                ? t("runtimeV3.rewind.rewoundCount", { count: outcome.deleted_transcript_count })
                 : t("runtimeV3.rewind.confirm"))
           );
           await refreshRuntimeV3State(true);
@@ -706,7 +706,7 @@ export function useFlowRuntimeV3Actions({
       const cleanText = payload.text.trim();
       const uploads = toV3AttachmentUploads(payload.attachments);
       if (!cleanText && uploads.length === 0) {
-        toast.warn("消息内容不能为空");
+        toast.warn(t("runtimeV3.queue.emptyMessage"));
         return false;
       }
       try {

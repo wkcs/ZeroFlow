@@ -6,7 +6,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { api } from "../../api";
-import { useI18n } from "../../i18n";
+import { useI18n, type MessageKey } from "../../i18n";
+import { zhHans } from "../../i18n/messages/zh-Hans";
 import { toast } from "../ui";
 import {
   extractSlashCommandName,
@@ -50,6 +51,19 @@ export interface SlashCommandHostApi {
   }) => Promise<ExecutePluginCommandResult>;
 }
 
+type SlashTranslateFn = (key: MessageKey, params?: Record<string, string | number>) => string;
+
+function defaultSlashTranslate(
+  key: MessageKey,
+  params?: Record<string, string | number>
+): string {
+  const template = zhHans[key] ?? key;
+  if (!params) return template;
+  return template.replace(/\{(\w+)\}/g, (_, k: string) =>
+    params[k] !== undefined ? String(params[k]) : `{${k}}`
+  );
+}
+
 export interface ExecuteSlashCommandParams {
   cmd: SlashCommandDef;
   args: string;
@@ -68,6 +82,7 @@ export interface ExecuteSlashCommandParams {
   onOpenTurnDiff?: () => void;
   onCompactSession?: (instructions?: string | null) => Promise<boolean | void> | boolean | void;
   onBeforeExecutePlugin?: () => boolean;
+  t?: SlashTranslateFn;
   notifyOk: (message: string) => void;
   notifyWarn: (message: string) => void;
   notifyErr: (message: string) => void;
@@ -100,19 +115,21 @@ export async function executeSlashCommandWithPriority(
     onOpenTurnDiff,
     onCompactSession,
     onBeforeExecutePlugin,
+    t,
     notifyOk,
     notifyWarn,
     notifyErr,
     notifyInfo,
   } = params;
 
+  const translate = t ?? defaultSlashTranslate;
   const normalized = cmd.command.trim().toLowerCase();
   const hasExplicitCaps = capabilities !== undefined && capabilities !== null;
 
   if (onBeforeExecutePlugin && !onBeforeExecutePlugin()) {
     // 防止在会话尚未就绪时把原生控制命令误当作普通 prompt 发出
     if (normalized === "/compact" || normalized === "/btw" || normalized === "/diff") {
-      notifyWarn("当前会话尚未就绪，请稍后再试");
+      notifyWarn(translate("runtimeV3.slash.sessionNotReady"));
       return true;
     }
     return false;
@@ -121,12 +138,12 @@ export async function executeSlashCommandWithPriority(
   // 1. `/compact [instructions]`：一律走原生压缩 RPC 或外部回调，绝不降级成普通文本 prompt
   if (normalized === "/compact") {
     if (hasExplicitCaps && !capabilities.supports_compact) {
-      notifyWarn("当前运行时不支持原生上下文压缩");
+      notifyWarn(translate("runtimeV3.slash.compactUnsupported"));
       return true;
     }
     const cleanInstructions = args.trim();
     if (cleanInstructions && hasExplicitCaps && !capabilities.supports_compact_instructions) {
-      notifyWarn("当前运行时不支持附带自定义指令的上下文压缩");
+      notifyWarn(translate("runtimeV3.slash.compactInstructionsUnsupported"));
       return true;
     }
     try {
@@ -134,9 +151,9 @@ export async function executeSlashCommandWithPriority(
         await onCompactSession(cleanInstructions || null);
       } else if (flowId.trim()) {
         await hostApi.compactOrchestratorSession(flowId, cleanInstructions || null);
-        notifyOk("上下文压缩完成");
+        notifyOk(translate("runtimeV3.compaction.completed"));
       } else {
-        notifyWarn("当前会话尚未就绪，暂无法压缩上下文");
+        notifyWarn(translate("runtimeV3.slash.compactSessionNotReady"));
       }
     } catch (e) {
       notifyErr(e instanceof Error ? e.message : String(e));
@@ -148,18 +165,18 @@ export async function executeSlashCommandWithPriority(
   if (normalized === "/btw") {
     const sideMode = capabilities?.side_question;
     if (hasExplicitCaps && (!sideMode || sideMode === "none")) {
-      notifyWarn("当前运行时不支持原生支线问答");
+      notifyWarn(translate("runtimeV3.slash.sideQuestionUnsupported"));
       return true;
     }
     if (hasNativeSession === false) {
-      notifyWarn("请先建立原生会话后再发起支线问答");
+      notifyWarn(translate("runtimeV3.slash.sideQuestionNoSession"));
       return true;
     }
     const question = args.trim();
     if (onOpenSideQuestion) {
       onOpenSideQuestion(question || undefined);
     } else {
-      notifyInfo("支线问答面板暂未就绪");
+      notifyInfo(translate("runtimeV3.slash.sideQuestionNotReady"));
     }
     return true;
   }
@@ -169,7 +186,7 @@ export async function executeSlashCommandWithPriority(
     if (hasExplicitCaps) {
       const allowDiff = Boolean(capabilities.supports_turn_diff) || Boolean(hasTurnDiffs);
       if (!allowDiff) {
-        notifyWarn("当前运行时不支持原生轮次变更视图");
+        notifyWarn(translate("runtimeV3.slash.turnDiffUnsupported"));
         return true;
       }
       if (onOpenTurnDiff) {
@@ -177,7 +194,7 @@ export async function executeSlashCommandWithPriority(
       } else if (flowScope === "workflow" && onOpenArtifacts) {
         onOpenArtifacts();
       } else {
-        notifyInfo("轮次变更视图暂未就绪");
+        notifyInfo(translate("runtimeV3.slash.turnDiffNotReady"));
       }
       return true;
     }
@@ -188,7 +205,7 @@ export async function executeSlashCommandWithPriority(
       } else if (flowScope === "workflow" && onOpenArtifacts) {
         onOpenArtifacts();
       } else {
-        notifyInfo("轮次变更视图暂未就绪");
+        notifyInfo(translate("runtimeV3.slash.turnDiffNotReady"));
       }
       return true;
     }
@@ -225,12 +242,12 @@ export async function executeSlashCommandWithPriority(
     if (out.length > 80 || out.includes("\n")) {
       onPluginCommandResult(res);
     } else if (out.trim()) {
-      notifyOk(`${res.command}：${out.trim()}`);
+      notifyOk(translate("runtimeV3.slash.pluginOutput", { command: res.command, output: out.trim() }));
     } else {
-      notifyOk(`已执行插件命令 ${res.command}`);
+      notifyOk(translate("runtimeV3.slash.pluginExecuted", { command: res.command }));
     }
   } catch (e) {
-    notifyErr(`执行插件命令失败：${String(e)}`);
+    notifyErr(translate("runtimeV3.slash.pluginFailed", { error: String(e) }));
   }
   return true;
 }
@@ -427,6 +444,7 @@ export function useFlowModelAndSlash({
         onOpenTurnDiff,
         onCompactSession,
         onBeforeExecutePlugin,
+        t,
         notifyOk: toast.ok,
         notifyWarn: toast.warn,
         notifyErr: toast.err,
@@ -449,6 +467,7 @@ export function useFlowModelAndSlash({
       onPluginCommandResult,
       pluginCommands,
       sessionKey,
+      t,
       workspaceId,
     ]
   );

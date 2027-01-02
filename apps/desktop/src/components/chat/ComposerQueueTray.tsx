@@ -236,7 +236,7 @@ export function QueueModeMenuButton({
                     type="button"
                     role="menuitemradio"
                     aria-checked={active}
-                    disabled={busy}
+                    disabled={disabled || busy}
                     className={`zf-queue-mode-option ${active ? "is-active" : ""}`.trim()}
                     onClick={() => {
                       if (!active) {
@@ -264,7 +264,7 @@ export function QueueModeMenuButton({
                     type="button"
                     role="menuitemradio"
                     aria-checked={active}
-                    disabled={busy}
+                    disabled={disabled || busy}
                     className={`zf-queue-mode-option ${active ? "is-active" : ""}`.trim()}
                     onClick={() => {
                       if (!active) {
@@ -284,7 +284,7 @@ export function QueueModeMenuButton({
             <button
               type="button"
               role="menuitem"
-              disabled={busy}
+              disabled={disabled || busy}
               className="zf-queue-mode-option is-danger"
               onClick={() => {
                 void onConfigureQueue({ clear: true });

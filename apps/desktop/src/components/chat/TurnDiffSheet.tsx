@@ -154,6 +154,36 @@ export function parseEntryDiffLines(entry: FileDiffEntry): EditDiffLine[] {
   }));
 }
 
+export interface NormalizedTurnDiffFile {
+  entry: FileDiffEntry;
+  lines: EditDiffLine[];
+  additions: number;
+  deletions: number;
+}
+
+/**
+ * 统一规范化单轮文件变更的解析行与有效增删行数：当原始 `additions` 与 `deletions`
+ * 均为 0 且存在解析行时回退按真实 `add`/`del` 行计数，确保顶栏、文件索引与文件卡片口径一致。
+ */
+export function normalizeTurnDiffFiles(entries: FileDiffEntry[]): NormalizedTurnDiffFile[] {
+  return entries.map((entry) => {
+    const lines = parseEntryDiffLines(entry);
+    let additions = entry.additions;
+    let deletions = entry.deletions;
+    if (additions === 0 && deletions === 0 && lines.length > 0) {
+      let parsedAdd = 0;
+      let parsedDel = 0;
+      for (const line of lines) {
+        if (line.kind === "add") parsedAdd += 1;
+        else if (line.kind === "del") parsedDel += 1;
+      }
+      additions = parsedAdd;
+      deletions = parsedDel;
+    }
+    return { entry, lines, additions, deletions };
+  });
+}
+
 function formatTurnPillLabel(diff: TurnDiffRecord, index: number): string {
   const rawId = diff.turn_id.trim();
   const numMatch = rawId.match(/(\d+)$/);
@@ -167,19 +197,29 @@ function formatTurnPillLabel(diff: TurnDiffRecord, index: number): string {
 }
 
 const TurnDiffFileCard = memo(function TurnDiffFileCard({
-  entry,
+  item,
   cardIndex,
 }: {
-  entry: FileDiffEntry;
+  item: NormalizedTurnDiffFile;
   cardIndex: number;
 }) {
+  const { entry, lines, additions, deletions } = item;
   const { t } = useI18n();
   const [showAll, setShowAll] = useState(false);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const { dir, fileName } = useMemo(() => splitDisplayPath(entry.path), [entry.path]);
   const lang = useMemo(() => inferHighlightLanguage(entry.path), [entry.path]);
-  const lines = useMemo(() => parseEntryDiffLines(entry), [entry]);
   const visibleLines = useMemo(
     () => (showAll ? lines : lines.slice(0, DEFAULT_VISIBLE_LINES)),
     [lines, showAll]
@@ -187,23 +227,22 @@ const TurnDiffFileCard = memo(function TurnDiffFileCard({
   const hiddenCount = lines.length - visibleLines.length;
   const statusMeta = formatStatusBadge(entry.status);
 
-  const effectiveAdditions = useMemo(() => {
-    if (entry.additions > 0 || entry.deletions > 0) return entry.additions;
-    return lines.filter((l) => l.kind === "add").length;
-  }, [entry.additions, entry.deletions, lines]);
-
-  const effectiveDeletions = useMemo(() => {
-    if (entry.additions > 0 || entry.deletions > 0) return entry.deletions;
-    return lines.filter((l) => l.kind === "del").length;
-  }, [entry.additions, entry.deletions, lines]);
-
   const handleCopy = useCallback(() => {
     const payload = entry.unified_diff || "";
     if (!payload || typeof navigator === "undefined" || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(payload).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1400);
-    });
+    void navigator.clipboard
+      .writeText(payload)
+      .then(() => {
+        setCopied(true);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopied(false);
+        }, 1400);
+      })
+      .catch(() => {});
   }, [entry.unified_diff]);
 
   return (
@@ -222,7 +261,7 @@ const TurnDiffFileCard = memo(function TurnDiffFileCard({
           )}
         </div>
         <div className="zf-tdiff-file-head-right">
-          <DiffStatBadge additions={effectiveAdditions} deletions={effectiveDeletions} />
+          <DiffStatBadge additions={additions} deletions={deletions} />
           {entry.unified_diff && (
             <button
               type="button"
@@ -360,7 +399,15 @@ export function TurnDiffSheet({
     return turnDiffs[turnDiffs.length - 1] ?? null;
   }, [turnDiffs, selectedTurnId]);
 
-  const files = useMemo(() => resolveTurnDiffFiles(activeRecord), [activeRecord]);
+  const files = useMemo(
+    () => normalizeTurnDiffFiles(resolveTurnDiffFiles(activeRecord)),
+    [activeRecord]
+  );
+
+  const turnFileCounts = useMemo(
+    () => turnDiffs.map((diff) => resolveTurnDiffFiles(diff).length),
+    [turnDiffs]
+  );
 
   const totals = useMemo(() => {
     let additions = 0;
@@ -449,7 +496,7 @@ export function TurnDiffSheet({
         >
           {turnDiffs.map((diff, idx) => {
             const isSelected = activeRecord?.turn_id === diff.turn_id;
-            const fileCount = resolveTurnDiffFiles(diff).length;
+            const fileCount = turnFileCounts[idx] ?? 0;
             return (
               <button
                 key={`${diff.turn_id}-${idx}`}
@@ -487,7 +534,8 @@ export function TurnDiffSheet({
           <>
             {files.length > 1 && (
               <div className="zf-tdiff-file-index" role="list">
-                {files.map((f, idx) => {
+                {files.map((item, idx) => {
+                  const f = item.entry;
                   const { dir, fileName } = splitDisplayPath(f.path);
                   const statusMeta = formatStatusBadge(f.status);
                   const isActiveFile = selectedFilePath === f.path;
@@ -507,7 +555,7 @@ export function TurnDiffSheet({
                         {dir && <span className="zf-edit-diff-dir">{dir}</span>}
                         <span className="zf-edit-diff-file">{fileName || f.path}</span>
                       </span>
-                      <DiffStatBadge additions={f.additions} deletions={f.deletions} />
+                      <DiffStatBadge additions={item.additions} deletions={item.deletions} />
                     </button>
                   );
                 })}
@@ -515,10 +563,10 @@ export function TurnDiffSheet({
             )}
 
             <div className="zf-tdiff-cards">
-              {files.map((f, idx) => (
+              {files.map((item, idx) => (
                 <TurnDiffFileCard
-                  key={`${activeRecord.turn_id}:${f.path}:${idx}`}
-                  entry={f}
+                  key={`${activeRecord.turn_id}:${item.entry.path}:${idx}`}
+                  item={item}
                   cardIndex={idx}
                 />
               ))}

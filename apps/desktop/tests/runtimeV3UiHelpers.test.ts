@@ -29,7 +29,11 @@ import {
   shouldRouteSubmitToNativeFollowup,
   shouldShowTurnDiffEntry,
 } from "../src/components/chat/runtimeV3Capabilities";
-import { parseEntryDiffLines, resolveTurnDiffFiles } from "../src/components/chat/TurnDiffSheet";
+import {
+  normalizeTurnDiffFiles,
+  parseEntryDiffLines,
+  resolveTurnDiffFiles,
+} from "../src/components/chat/TurnDiffSheet";
 import { isNativeImeKeyEvent } from "../src/utils/ime";
 import type {
   FlowRecord,
@@ -524,6 +528,25 @@ describe("formatCompactTokenCount & parseContextBreakdown", () => {
     expect(parseContextBreakdown("{invalid-json")).toEqual([]);
     expect(parseContextBreakdown(null)).toEqual([]);
   });
+
+  test("parseContextBreakdown 过滤非 Token 的 cost/元数据键并排除四舍五入为 0 的小数", () => {
+    const entries = parseContextBreakdown(
+      JSON.stringify({
+        systemPrompt: 1200,
+        conversation: 4000,
+        cost: 1.25,
+        costUsd: 0.42,
+        total_cost: 3.5,
+        currency: 1,
+        amount: 2,
+        usd: 0.99,
+        price: 5,
+        tinyNoise: 0.4,
+      })
+    );
+    expect(entries.map((e) => e.key)).toEqual(["conversation", "systemPrompt"]);
+    expect(entries.map((e) => e.tokens)).toEqual([4000, 1200]);
+  });
 });
 
 describe("findAdjacentDialogTurns & resolveTimelineTurnActions", () => {
@@ -914,5 +937,30 @@ describe("Task 10 队列 Hold / 原生 Follow-up / Steer 门控与 TurnDiff 诚�
         deletions: 0,
       })
     ).toEqual([]);
+  });
+
+  test("normalizeTurnDiffFiles 在原始增删数为 0 时统一按解析行计算有效统计，避免顶栏与卡片不一致", () => {
+    const normalized = normalizeTurnDiffFiles([
+      {
+        path: "src/fallback.ts",
+        old_path: null,
+        status: "modified",
+        unified_diff: "@@ -1,2 +1,3 @@\n keep\n-old\n+new1\n+new2",
+        additions: 0,
+        deletions: 0,
+      },
+      {
+        path: "src/explicit.ts",
+        old_path: null,
+        status: "modified",
+        unified_diff: "@@ -1 +1 @@\n-a\n+b",
+        additions: 7,
+        deletions: 2,
+      },
+    ]);
+    expect(normalized[0]?.additions).toBe(2);
+    expect(normalized[0]?.deletions).toBe(1);
+    expect(normalized[1]?.additions).toBe(7);
+    expect(normalized[1]?.deletions).toBe(2);
   });
 });

@@ -1292,7 +1292,7 @@ pub struct CodexWarmSession {
 }
 
 impl CodexWarmSession {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn core_for_test(&self) -> Arc<CodexWarmCore> {
         Arc::clone(&self.core)
     }

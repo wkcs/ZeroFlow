@@ -1550,14 +1550,24 @@ async fn fork_orchestrator_turn_binds_new_native_session_id_and_rejects_unsuppor
     for idx in 1..=2 {
         h.state.lock().unwrap().turn_scripts.push_back(TurnScript::Auto {
             session_id: "sid-fork-src".into(),
-            events: vec![AgentEvent::CheckpointRecorded(CheckpointRef {
-                checkpoint_id: format!("cp-fork-{idx}"),
-                turn_id: format!("turn-{idx}"),
-                user_message_id: Some(format!("umsg-fork-{idx}")),
-                fingerprint: None,
-                occurrence: None,
-                includes_files: false,
-            })],
+            events: vec![
+                AgentEvent::CheckpointRecorded(CheckpointRef {
+                    checkpoint_id: format!("cp-fork-{idx}"),
+                    turn_id: format!("turn-{idx}"),
+                    user_message_id: Some(format!("umsg-fork-{idx}")),
+                    fingerprint: None,
+                    occurrence: None,
+                    includes_files: false,
+                }),
+                AgentEvent::ContextUsage(ContextUsageSnapshot {
+                    used_tokens: idx * 12_000,
+                    context_window: 200_000,
+                    auto_compact_window: Some(160_000),
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    breakdown_json: None,
+                }),
+            ],
             reply: format!("原会话回复 {idx}"),
         });
         let atts = if idx == 1 {
@@ -1648,6 +1658,8 @@ async fn fork_orchestrator_turn_binds_new_native_session_id_and_rejects_unsuppor
     let new_handle = new_binding.handles.get("native-ops-v3").unwrap();
     assert_eq!(new_handle.vendor_session_id, "sid-forked-native-99");
     assert_eq!(new_handle.synced_transcript_id, new_items[1].id);
+    assert!(new_handle.context_usage.is_none(), "历史点分叉必须清空旧末尾 context_usage");
+    assert!(new_handle.last_input_tokens.is_none(), "历史点分叉必须清空旧末尾 last_input_tokens");
 
     // 验证向底层传递了第 1 轮检查点且非 ephemeral
     let st = h.state.lock().unwrap();
@@ -1661,6 +1673,29 @@ async fn fork_orchestrator_turn_binds_new_native_session_id_and_rejects_unsuppor
         Some("cp-fork-1")
     );
     drop(st);
+
+    // 最新轮分叉（has_later_turns == false）必须完整继承 context_usage 与 last_input_tokens
+    let t2_assistant_id = src_items[3].id;
+    h.state.lock().unwrap().fork_results.push_back(Ok(ForkResult {
+        session_id: "sid-forked-latest".into(),
+        ephemeral: false,
+    }));
+    let latest_forked = h
+        .orch
+        .fork_orchestrator_turn_v3(&h.flow_id, t2_assistant_id, None)
+        .await
+        .expect("最新轮分叉应成功");
+    let latest_handle = h
+        .store
+        .get_session_runtime_binding(&latest_forked.flow.flow_id, "_orchestrator")
+        .unwrap()
+        .unwrap()
+        .handles
+        .get("native-ops-v3")
+        .cloned()
+        .unwrap();
+    assert_eq!(latest_handle.context_usage.as_ref().map(|u| u.used_tokens), Some(24_000));
+    assert_eq!(latest_handle.last_input_tokens, Some(24_000));
 
     // 2. Workflow 编排会话同样支持原生分叉
     let wf_h = setup_harness(false, base_caps_json()).await;
@@ -2355,4 +2390,58 @@ async fn workflow_cold_warmup_enforces_readonly_policy_and_blocks_cold_followup(
         st.closed_ephemeral_sessions >= 2,
         "Workflow 冷态控制会话用毕必须立即关闭回收"
     );
+}
+
+#[tokio::test]
+async fn rewind_cleans_codex_checkpoint_keyed_turn_diffs_and_protects_retained_under_same_ts() {
+    let h = setup_harness(true, base_caps_json()).await;
+    for idx in 1..=2 {
+        h.state.lock().unwrap().turn_scripts.push_back(TurnScript::Auto {
+            session_id: "sid-codex-diff".into(),
+            events: vec![
+                AgentEvent::CheckpointRecorded(CheckpointRef {
+                    checkpoint_id: format!("srv-turn-{idx}"),
+                    turn_id: format!("codex-turn-{idx}"),
+                    user_message_id: None,
+                    fingerprint: None,
+                    occurrence: None,
+                    includes_files: false,
+                }),
+                AgentEvent::TurnDiff(TurnDiffEvent {
+                    turn_id: format!("srv-turn-{idx}"),
+                    unified_diff: Some(format!("diff-srv-{idx}")),
+                    files: vec![],
+                    is_cumulative: false,
+                }),
+            ],
+            reply: format!("Codex 回复 {idx}"),
+        });
+        h.orch
+            .chat_with_plain_runtime(&h.flow_id, &format!("Codex 提问 {idx}"), &[], Some("native-ops-v3"), None, None, None)
+            .await
+            .unwrap();
+    }
+    let items = h.store.list_transcript_items(&h.flow_id, Some("orchestrator"), None).unwrap();
+    let t2_human = &items[2];
+    // 将第 1 轮 diff 的 updated_at 刻意拉齐为与第 2 轮删除起点相同，验证靠 checkpoint_id 键空间精准保护
+    let mut diff1 = h.store.list_turn_diffs(&h.flow_id, Some("_orchestrator")).unwrap()
+        .into_iter().find(|d| d.turn_id == "srv-turn-1").unwrap();
+    diff1.updated_at = t2_human.created_at.clone();
+    h.store.upsert_turn_diff(&diff1).unwrap();
+
+    h.state.lock().unwrap().rewind_results.push_back(Ok(RewindResult {
+        new_session_id: None,
+        files_reverted: false,
+        staged: false,
+        reverted_files: Vec::new(),
+        summary: None,
+    }));
+    h.orch
+        .rewind_orchestrator_turn_v3(&h.flow_id, t2_human.id, false, RewindAction::Apply)
+        .await
+        .expect("Codex 键空间回退应成功");
+
+    let diffs = h.store.list_turn_diffs(&h.flow_id, Some("_orchestrator")).unwrap();
+    assert_eq!(diffs.len(), 1, "回退必须删除 srv-turn-2 并保护相同时间戳的 srv-turn-1");
+    assert_eq!(diffs[0].turn_id, "srv-turn-1");
 }
