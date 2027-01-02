@@ -128,11 +128,10 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use zf_contracts::zeroflow_runtime::types::{
-    AuthState, AuthStatus,
-        HookCapabilities, ModelDescriptor, OptionChoice, OptionConflict, OptionDescriptor,
-        OptionKind, OptionRole, PermissionEnforcement, PermissionModeDescriptor,
-        PermissionReplyDecision, PermissionRequestEvent, RuntimeCapability, RuntimeInfo,
-        SkillDeliveryMode, SteeringMode, TransportMode,
+        AuthState, AuthStatus, HookCapabilities, ModelDescriptor, OptionChoice, OptionConflict,
+        OptionDescriptor, OptionKind, OptionRole, PermissionEnforcement, PermissionModeDescriptor,
+        PermissionReplyDecision, PermissionRequestEvent, RewindSupport, RuntimeCapability,
+        RuntimeInfo, SideQuestionMode, SkillDeliveryMode, SteeringMode, TransportMode,
     };
     use zf_orchestrator::{
         AgentStreamDelta, GatewayPermissionRequest, GatewaySessionKind, PermissionGatewayOutcome,
@@ -259,6 +258,13 @@ mod tests {
                     session_start: true,
                     pre_compact: false,
                 },
+                rewind: RewindSupport::HistoryOnly,
+                supports_staged_rewind: false,
+                side_question: SideQuestionMode::EphemeralFork,
+                supports_turn_diff: true,
+                supports_auto_compaction_toggle: false,
+                supports_native_followup_queue: false,
+                supports_queue_mode: false,
             },
             permission_modes: vec![
                 PermissionModeDescriptor {
@@ -343,6 +349,13 @@ mod tests {
         assert_eq!(json["capabilities"]["supports_live_option_update"], true);
         assert_eq!(json["capabilities"]["supports_live_permission_callback"], true);
         assert_eq!(json["capabilities"]["supports_user_input_callback"], true);
+        assert_eq!(json["capabilities"]["rewind"], "history-only");
+        assert_eq!(json["capabilities"]["supports_staged_rewind"], false);
+        assert_eq!(json["capabilities"]["side_question"], "ephemeral-fork");
+        assert_eq!(json["capabilities"]["supports_turn_diff"], true);
+        assert_eq!(json["capabilities"]["supports_auto_compaction_toggle"], false);
+        assert_eq!(json["capabilities"]["supports_native_followup_queue"], false);
+        assert_eq!(json["capabilities"]["supports_queue_mode"], false);
 
         let opts = json["models"][0]["options"]
             .as_array()
@@ -395,6 +408,10 @@ mod tests {
         assert_eq!(legacy_dto.id, "claude-code");
         assert_eq!(legacy_dto.capabilities.transport, "native-stream");
         assert_eq!(legacy_dto.capabilities.steering, "none");
+        assert_eq!(legacy_dto.capabilities.rewind, "none");
+        assert_eq!(legacy_dto.capabilities.side_question, "none");
+        assert!(!legacy_dto.capabilities.supports_turn_diff);
+        assert!(!legacy_dto.capabilities.supports_native_followup_queue);
         assert!(legacy_dto.permission_modes.is_empty());
         assert!(legacy_dto.models[0].options.is_empty());
     }
@@ -1026,6 +1043,13 @@ mod tests {
                         session_start: false,
                         pre_compact: false,
                     },
+                    rewind: RewindSupport::None,
+                    supports_staged_rewind: false,
+                    side_question: SideQuestionMode::None,
+                    supports_turn_diff: false,
+                    supports_auto_compaction_toggle: false,
+                    supports_native_followup_queue: false,
+                    supports_queue_mode: false,
                 },
                 permission_modes: Vec::new(),
                 default_permission_mode: None,

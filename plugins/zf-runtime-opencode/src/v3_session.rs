@@ -12,8 +12,10 @@ use tokio::sync::{mpsc, Mutex, Notify};
 use zf_contracts::model_catalog::SYNTHETIC_OPTION_PREFIX;
 use zf_contracts::zeroflow_runtime::adapter::{AgentSession, AgentSessionResource};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, OptionPatch, OptionUpdateOutcome, OptionValue, PermissionReply,
-    SessionHealth, SessionOpenSpec, TextChunkEvent, TokenUsage, TurnRequest, TurnTerminalEvent,
+    AgentEvent, AttachmentItem, ForkRequest, ForkResult, OptionPatch, OptionUpdateOutcome,
+    OptionValue, PermissionReply, QueueDeliveryMode, RewindRequest, RewindResult, SessionHealth,
+    SessionOpenSpec, SideQuestionRequest, SideQuestionResult, TextChunkEvent, TokenUsage,
+    TurnDiffEvent, TurnRequest, TurnTerminalEvent,
 };
 use zf_runtime_kit::acp_v3::{
     compose_turn_prompt, pump_event_receiver_to_typed_sender, AcpWarmConfig, AcpWarmSession,
@@ -795,6 +797,81 @@ impl AgentSessionResource for OpenCodeV3Session {
             OpenCodeTransport::Acp(s) => s.stop_subagent(subagent_id).await,
             OpenCodeTransport::OneShotCli(_) => Ok(WitResult::Err(
                 "OpenCode 旧版 CLI 回退模式不支持子代理控制".into(),
+            )),
+        }
+    }
+
+    async fn fork(&self, req: ForkRequest) -> Result<WitResult<ForkResult, String>> {
+        match &self.inner {
+            OpenCodeTransport::Acp(s) => s.fork(req).await,
+            OpenCodeTransport::OneShotCli(_) => Ok(WitResult::Err(
+                "OpenCode 旧版 CLI 回退模式不支持原生会话分叉".into(),
+            )),
+        }
+    }
+
+    async fn rewind(&self, req: RewindRequest) -> Result<WitResult<RewindResult, String>> {
+        match &self.inner {
+            OpenCodeTransport::Acp(s) => s.rewind(req).await,
+            OpenCodeTransport::OneShotCli(_) => Ok(WitResult::Err(
+                "OpenCode 旧版 CLI 回退模式不支持原生会话回退".into(),
+            )),
+        }
+    }
+
+    async fn enqueue_followup(
+        &self,
+        message: String,
+        attachments: Vec<AttachmentItem>,
+    ) -> Result<WitResult<(), String>> {
+        match &self.inner {
+            OpenCodeTransport::Acp(s) => s.enqueue_followup(message, attachments).await,
+            OpenCodeTransport::OneShotCli(_) => Ok(WitResult::Err(
+                "OpenCode 旧版 CLI 回退模式不支持原生跟进队列".into(),
+            )),
+        }
+    }
+
+    async fn configure_queue(
+        &self,
+        steering_mode: Option<QueueDeliveryMode>,
+        followup_mode: Option<QueueDeliveryMode>,
+        clear: bool,
+    ) -> Result<WitResult<(), String>> {
+        match &self.inner {
+            OpenCodeTransport::Acp(s) => s.configure_queue(steering_mode, followup_mode, clear).await,
+            OpenCodeTransport::OneShotCli(_) => Ok(WitResult::Err(
+                "OpenCode 旧版 CLI 回退模式不支持原生队列策略配置".into(),
+            )),
+        }
+    }
+
+    async fn set_auto_compaction(&self, enabled: bool) -> Result<WitResult<(), String>> {
+        match &self.inner {
+            OpenCodeTransport::Acp(s) => s.set_auto_compaction(enabled).await,
+            OpenCodeTransport::OneShotCli(_) => Ok(WitResult::Err(
+                "OpenCode 旧版 CLI 回退模式不支持自动压缩开关".into(),
+            )),
+        }
+    }
+
+    async fn ask_side_question(
+        &self,
+        req: SideQuestionRequest,
+    ) -> Result<WitResult<SideQuestionResult, String>> {
+        match &self.inner {
+            OpenCodeTransport::Acp(s) => s.ask_side_question(req).await,
+            OpenCodeTransport::OneShotCli(_) => Ok(WitResult::Err(
+                "OpenCode 旧版 CLI 回退模式不支持原生支线问答".into(),
+            )),
+        }
+    }
+
+    async fn get_session_diff(&self) -> Result<WitResult<Option<TurnDiffEvent>, String>> {
+        match &self.inner {
+            OpenCodeTransport::Acp(s) => s.get_session_diff().await,
+            OpenCodeTransport::OneShotCli(_) => Ok(WitResult::Err(
+                "OpenCode 旧版 CLI 回退模式不支持原生会话 Diff 查询".into(),
             )),
         }
     }

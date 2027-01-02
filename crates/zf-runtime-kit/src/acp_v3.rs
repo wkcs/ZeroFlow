@@ -13,10 +13,12 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, ContextUsageSnapshot, InteractionMode, McpServerSpec, McpTransport,
-    OptionPatch, OptionUpdateOutcome, OptionValue, PermissionEnforcement, PermissionModeDescriptor,
-    PermissionReply, PermissionReplyDecision, SessionHealth, TextChunkEvent, TokenUsage,
-    ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent, TurnRequest, TurnTerminalEvent,
+    AgentEvent, AttachmentItem, ContextUsageSnapshot, ForkRequest, ForkResult, InteractionMode,
+    McpServerSpec, McpTransport, OptionPatch, OptionUpdateOutcome, OptionValue,
+    PermissionEnforcement, PermissionModeDescriptor, PermissionReply, PermissionReplyDecision,
+    QueueDeliveryMode, RewindRequest, RewindResult, SessionHealth, SideQuestionRequest,
+    SideQuestionResult, TextChunkEvent, TokenUsage, ToolFinishedEvent, ToolPolicySpec,
+    ToolStartedEvent, TurnDiffEvent, TurnRequest, TurnTerminalEvent,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -2170,6 +2172,72 @@ impl AgentSessionResource for AcpWarmSession {
             )),
             Err(err) => Ok(WitResult::Err(err.into_message())),
         }
+    }
+
+    async fn fork(&self, _req: ForkRequest) -> zpf_sdk::Result<WitResult<ForkResult, String>> {
+        Ok(WitResult::Err(format!(
+            "{} 当前不支持原生会话分叉",
+            self.core.runtime_name
+        )))
+    }
+
+    async fn rewind(
+        &self,
+        _req: RewindRequest,
+    ) -> zpf_sdk::Result<WitResult<RewindResult, String>> {
+        Ok(WitResult::Err(format!(
+            "{} 当前不支持原生会话回退",
+            self.core.runtime_name
+        )))
+    }
+
+    async fn enqueue_followup(
+        &self,
+        _message: String,
+        _attachments: Vec<AttachmentItem>,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err(format!(
+            "{} 当前不支持原生跟进队列",
+            self.core.runtime_name
+        )))
+    }
+
+    async fn configure_queue(
+        &self,
+        _steering_mode: Option<QueueDeliveryMode>,
+        _followup_mode: Option<QueueDeliveryMode>,
+        _clear: bool,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err(format!(
+            "{} 当前不支持原生队列策略配置",
+            self.core.runtime_name
+        )))
+    }
+
+    async fn set_auto_compaction(&self, _enabled: bool) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err(format!(
+            "{} 当前不支持自动压缩开关",
+            self.core.runtime_name
+        )))
+    }
+
+    async fn ask_side_question(
+        &self,
+        _req: SideQuestionRequest,
+    ) -> zpf_sdk::Result<WitResult<SideQuestionResult, String>> {
+        Ok(WitResult::Err(format!(
+            "{} 当前不支持原生支线问答",
+            self.core.runtime_name
+        )))
+    }
+
+    async fn get_session_diff(
+        &self,
+    ) -> zpf_sdk::Result<WitResult<Option<TurnDiffEvent>, String>> {
+        Ok(WitResult::Err(format!(
+            "{} 当前不支持原生会话 Diff 查询",
+            self.core.runtime_name
+        )))
     }
 
     async fn health_check(&self) -> zpf_sdk::Result<SessionHealth> {

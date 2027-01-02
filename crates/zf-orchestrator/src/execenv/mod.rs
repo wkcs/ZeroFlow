@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zf_contracts::dsl::{EffectiveNodeConfig, SecurityFloor};
 use zf_contracts::zeroflow_runtime::types::{
-    AttachmentItem, HookCapabilities, RuntimeCapability, SessionOpenSpec, SkillDeliveryMode,
-    SteeringMode, TransportMode, TurnRequest,
+    AttachmentItem, HookCapabilities, RewindSupport, RuntimeCapability, SessionOpenSpec,
+    SideQuestionMode, SkillDeliveryMode, SteeringMode, TransportMode, TurnRequest,
 };
 
 pub use exec_spec_builder::{
@@ -184,11 +184,18 @@ pub fn default_conservative_capability() -> RuntimeCapability {
             session_start: false,
             pre_compact: false,
         },
+        rewind: RewindSupport::None,
+        supports_staged_rewind: false,
+        side_question: SideQuestionMode::None,
+        supports_turn_diff: false,
+        supports_auto_compaction_toggle: false,
+        supports_native_followup_queue: false,
+        supports_queue_mode: false,
     }
 }
 
 /// 尝试从 `RuntimeConfigRecord.cached_scan_json` 解析缓存探测能力。
-/// 兼容 v2/v3 schema（支持 snake_case 与 kebab-case 字段名），缺失的 v3 扩展位保守回落为 `false`。
+/// 兼容 v2/v3 schema（支持 snake_case 与 kebab-case 字段名），缺失的 v3 扩展位保守回落为 `false` / `None`。
 pub fn try_parse_runtime_capability_from_scan(
     cached_scan_json: Option<&str>,
 ) -> Option<RuntimeCapability> {
@@ -201,6 +208,7 @@ pub fn try_parse_runtime_capability_from_scan(
         "app-server" => TransportMode::AppServer,
         "acp" => TransportMode::Acp,
         "one-shot-cli" => TransportMode::OneShotCli,
+        "loopback-http" => TransportMode::LoopbackHttp,
         _ => return None,
     };
     let hooks_obj = cap.get("hooks").and_then(|v| v.as_object())?;
@@ -219,6 +227,21 @@ pub fn try_parse_runtime_capability_from_scan(
         "inject-live" => SteeringMode::InjectLive,
         "between-steps" => SteeringMode::BetweenSteps,
         _ => SteeringMode::None,
+    };
+    let rewind = match cap.get("rewind").and_then(|v| v.as_str()).unwrap_or("") {
+        "history-only" | "history_only" => RewindSupport::HistoryOnly,
+        "history-and-files" | "history_and_files" => RewindSupport::HistoryAndFiles,
+        _ => RewindSupport::None,
+    };
+    let side_question = match cap
+        .get("side_question")
+        .or_else(|| cap.get("side-question"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+    {
+        "native" => SideQuestionMode::Native,
+        "ephemeral-fork" | "ephemeral_fork" => SideQuestionMode::EphemeralFork,
+        _ => SideQuestionMode::None,
     };
     let bool_field = |obj: &serde_json::Map<String, serde_json::Value>,
                       snake: &str,
@@ -318,6 +341,33 @@ pub fn try_parse_runtime_capability_from_scan(
             session_start: hook_flag("session_start", "session-start"),
             pre_compact: hook_flag("pre_compact", "pre-compact"),
         },
+        rewind,
+        supports_staged_rewind: bool_field(
+            cap,
+            "supports_staged_rewind",
+            "supports-staged-rewind",
+            false,
+        ),
+        side_question,
+        supports_turn_diff: bool_field(cap, "supports_turn_diff", "supports-turn-diff", false),
+        supports_auto_compaction_toggle: bool_field(
+            cap,
+            "supports_auto_compaction_toggle",
+            "supports-auto-compaction-toggle",
+            false,
+        ),
+        supports_native_followup_queue: bool_field(
+            cap,
+            "supports_native_followup_queue",
+            "supports-native-followup-queue",
+            false,
+        ),
+        supports_queue_mode: bool_field(
+            cap,
+            "supports_queue_mode",
+            "supports-queue-mode",
+            false,
+        ),
     })
 }
 
@@ -371,6 +421,13 @@ mod tests {
                 session_start: true,
                 pre_compact: true,
             },
+            rewind: RewindSupport::None,
+            supports_staged_rewind: false,
+            side_question: SideQuestionMode::None,
+            supports_turn_diff: false,
+            supports_auto_compaction_toggle: false,
+            supports_native_followup_queue: false,
+            supports_queue_mode: false,
         }
     }
 
@@ -986,6 +1043,13 @@ mod tests {
                 session_start: false,
                 pre_compact: false,
             },
+            rewind: RewindSupport::None,
+            supports_staged_rewind: false,
+            side_question: SideQuestionMode::None,
+            supports_turn_diff: false,
+            supports_auto_compaction_toggle: false,
+            supports_native_followup_queue: false,
+            supports_queue_mode: false,
         };
 
         let prep = prepare_exec_env(ExecEnvSpec {
@@ -1193,6 +1257,35 @@ mod tests {
         let invalid_fallback = resolve_runtime_capability("demo-rt", Some("{invalid"));
         assert_eq!(invalid_fallback.transport, TransportMode::OneShotCli);
         assert!(!invalid_fallback.hooks.pre_tool_use);
+
+        // 校验 3.2.0 新增 7 项能力位与 loopback-http 传输（兼容 kebab-case 与 snake_case）
+        let v3_2_kebab = serde_json::json!({
+            "id": "opencode-next",
+            "capabilities": {
+                "transport": "loopback-http",
+                "supports-fork": true,
+                "rewind": "history-and-files",
+                "supports-staged-rewind": true,
+                "side-question": "ephemeral-fork",
+                "supports-turn-diff": true,
+                "supports-auto-compaction-toggle": true,
+                "supports-native-followup-queue": true,
+                "supports-queue-mode": true,
+                "hooks": {
+                    "pre-tool-use": true
+                }
+            }
+        })
+        .to_string();
+        let parsed_v3_2 = try_parse_runtime_capability_from_scan(Some(&v3_2_kebab)).unwrap();
+        assert_eq!(parsed_v3_2.transport, TransportMode::LoopbackHttp);
+        assert_eq!(parsed_v3_2.rewind, RewindSupport::HistoryAndFiles);
+        assert!(parsed_v3_2.supports_staged_rewind);
+        assert_eq!(parsed_v3_2.side_question, SideQuestionMode::EphemeralFork);
+        assert!(parsed_v3_2.supports_turn_diff);
+        assert!(parsed_v3_2.supports_auto_compaction_toggle);
+        assert!(parsed_v3_2.supports_native_followup_queue);
+        assert!(parsed_v3_2.supports_queue_mode);
     }
 
     #[test]

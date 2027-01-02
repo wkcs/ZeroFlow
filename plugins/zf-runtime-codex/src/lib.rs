@@ -135,6 +135,13 @@ pub fn codex_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability 
             session_start: true,
             pre_compact: true,
         },
+        rewind: zf_contracts::zeroflow_runtime::types::RewindSupport::None,
+        supports_staged_rewind: false,
+        side_question: zf_contracts::zeroflow_runtime::types::SideQuestionMode::None,
+        supports_turn_diff: false,
+        supports_auto_compaction_toggle: false,
+        supports_native_followup_queue: false,
+        supports_queue_mode: false,
     }
 }
 

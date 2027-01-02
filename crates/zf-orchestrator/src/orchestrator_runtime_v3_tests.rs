@@ -7,13 +7,14 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AuthState, AuthStatus,
-    AgentEvent, AttachmentItem, EnvPair, HookCapabilities, InteractionMode, OptionPatch,
-    OptionUpdateOutcome, PermissionEnforcement, PermissionModeDescriptor, PermissionReply,
-    PermissionReplyDecision, PermissionRequestEvent, RuntimeCapability, RuntimeInfo,
-    SessionHealth, SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode,
-    SubagentStartedEvent, SubagentStatus, SubagentUpdatedEvent, TextChunkEvent,
-    ToolStartedEvent, TransportMode, TurnRequest, TurnTerminalEvent, UserInputRequestEvent,
+    AgentEvent, AttachmentItem, AuthState, AuthStatus, EnvPair, ForkRequest, ForkResult,
+    HookCapabilities, InteractionMode, OptionPatch, OptionUpdateOutcome, PermissionEnforcement,
+    PermissionModeDescriptor, PermissionReply, PermissionReplyDecision, PermissionRequestEvent,
+    QueueDeliveryMode, RewindRequest, RewindResult, RewindSupport, RuntimeCapability, RuntimeInfo,
+    SessionHealth, SessionOpenSpec, SideQuestionMode, SideQuestionRequest, SideQuestionResult,
+    SkillDeliveryMode, SlashCommandDescriptor, SteeringMode, SubagentStartedEvent, SubagentStatus,
+    SubagentUpdatedEvent, TextChunkEvent, ToolStartedEvent, TransportMode, TurnDiffEvent,
+    TurnRequest, TurnTerminalEvent, UserInputRequestEvent,
 };
 use zf_engine::WorkflowEngine;
 use zf_host::{RunTokenSigner, StaticPlugin, ZeroFlowZpfHost};
@@ -37,10 +38,10 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^3.1"
+"zeroflow.runtime" = "^3.2"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@3.1.0"
+interface = "zeroflow.runtime/adapter@3.2.0"
 attributes = { runtime = "scripted-v3" }
 "#;
 
@@ -246,6 +247,46 @@ impl AgentSessionResource for ScriptedSession {
         Ok(WitResult::Ok(()))
     }
 
+    async fn fork(&self, _req: ForkRequest) -> zpf_sdk::Result<WitResult<ForkResult, String>> {
+        Ok(WitResult::Err("ScriptedSession 当前不支持原生分叉".into()))
+    }
+
+    async fn rewind(&self, _req: RewindRequest) -> zpf_sdk::Result<WitResult<RewindResult, String>> {
+        Ok(WitResult::Err("ScriptedSession 当前不支持原生回退".into()))
+    }
+
+    async fn enqueue_followup(
+        &self,
+        _message: String,
+        _attachments: Vec<AttachmentItem>,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err("ScriptedSession 当前不支持原生跟进队列".into()))
+    }
+
+    async fn configure_queue(
+        &self,
+        _steering_mode: Option<QueueDeliveryMode>,
+        _followup_mode: Option<QueueDeliveryMode>,
+        _clear: bool,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err("ScriptedSession 当前不支持队列策略配置".into()))
+    }
+
+    async fn set_auto_compaction(&self, _enabled: bool) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err("ScriptedSession 当前不支持自动压缩开关".into()))
+    }
+
+    async fn ask_side_question(
+        &self,
+        _req: SideQuestionRequest,
+    ) -> zpf_sdk::Result<WitResult<SideQuestionResult, String>> {
+        Ok(WitResult::Err("ScriptedSession 当前不支持支线问答".into()))
+    }
+
+    async fn get_session_diff(&self) -> zpf_sdk::Result<WitResult<Option<TurnDiffEvent>, String>> {
+        Ok(WitResult::Err("ScriptedSession 当前不支持会话 Diff".into()))
+    }
+
     async fn health_check(&self) -> zpf_sdk::Result<SessionHealth> {
         Ok(SessionHealth {
             alive: true,
@@ -305,6 +346,13 @@ impl Adapter for ScriptedRuntimeImpl {
                     session_start: false,
                     pre_compact: false,
                 },
+                rewind: RewindSupport::None,
+                supports_staged_rewind: false,
+                side_question: SideQuestionMode::None,
+                supports_turn_diff: false,
+                supports_auto_compaction_toggle: false,
+                supports_native_followup_queue: false,
+                supports_queue_mode: false,
             },
             permission_modes: vec![
                 PermissionModeDescriptor {
@@ -1839,6 +1887,13 @@ fn cross_runtime_switch_restores_model_preference_or_snaps_effort_downward() {
             session_start: false,
             pre_compact: false,
         },
+        rewind: RewindSupport::None,
+        supports_staged_rewind: false,
+        side_question: SideQuestionMode::None,
+        supports_turn_diff: false,
+        supports_auto_compaction_toggle: false,
+        supports_native_followup_queue: false,
+        supports_queue_mode: false,
     };
 
     // 1. 命中偏好记忆时优先恢复记忆中的思考等级与 extra_options

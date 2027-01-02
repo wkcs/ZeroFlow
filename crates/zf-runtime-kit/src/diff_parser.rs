@@ -1,0 +1,331 @@
+//! 统一 Diff（unified diff）解析工具，将运行时原生上报的 diff 文本转为结构化 `FileDiffEntry` 列表。
+
+use zf_contracts::zeroflow_runtime::types::FileDiffEntry;
+
+/// 剥离统一 Diff 头部路径中的时间戳后缀、外层引号与 `a/` / `b/` 前缀。
+fn clean_header_path(raw: &str, expected_prefix: Option<&str>) -> Option<String> {
+    let before_tab = raw.split('\t').next().unwrap_or(raw).trim();
+    if before_tab.is_empty() || before_tab == "/dev/null" {
+        return None;
+    }
+    let unquoted = unquote_diff_path(before_tab);
+    let stripped = match expected_prefix {
+        Some(prefix) => unquoted.strip_prefix(prefix).unwrap_or(&unquoted),
+        None => unquoted.as_str(),
+    };
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+/// 解开 Git 对含特殊字符路径添加的双引号包裹（如 `"a/foo bar.rs"`）。
+fn unquote_diff_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        inner
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .replace("\\t", "\t")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 解析 `diff --git a/<old> b/<new>` 头行中的旧/新路径作为兜底值。
+fn parse_diff_git_header(line: &str) -> (Option<String>, Option<String>) {
+    let Some(rest) = line.strip_prefix("diff --git ") else {
+        return (None, None);
+    };
+    let rest = rest.trim();
+    if let Some((left, right)) = rest.split_once(" b/") {
+        let old_p = clean_header_path(left, Some("a/"));
+        let new_p = clean_header_path(right, None);
+        return (old_p, new_p);
+    }
+    if let Some((left, right)) = rest.split_once(" \"b/") {
+        let old_p = clean_header_path(left, Some("a/"));
+        let new_raw = format!("\"b/{right}");
+        let new_p = clean_header_path(&new_raw, Some("b/"));
+        return (old_p, new_p);
+    }
+    let mut parts = rest.split_whitespace();
+    let old_p = parts.next().and_then(|p| clean_header_path(p, Some("a/")));
+    let new_p = parts.next().and_then(|p| clean_header_path(p, Some("b/")));
+    (old_p, new_p)
+}
+
+/// 解析单个文件块（以 `diff --git` 或 `--- ` 起头）为 `FileDiffEntry`。
+fn parse_file_block(lines: &[&str]) -> Option<FileDiffEntry> {
+    if lines.is_empty() {
+        return None;
+    }
+
+    let (git_old_path, git_new_path) = lines
+        .first()
+        .map(|l| parse_diff_git_header(l))
+        .unwrap_or((None, None));
+
+    let mut is_new = false;
+    let mut is_deleted = false;
+    let mut rename_from: Option<String> = None;
+    let mut rename_to: Option<String> = None;
+    let mut minus_path: Option<String> = None;
+    let mut plus_path: Option<String> = None;
+    let mut in_hunk = false;
+    let mut additions: u32 = 0;
+    let mut deletions: u32 = 0;
+
+    for &line in lines {
+        if line.starts_with("@@") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            if line.starts_with("new file mode ") {
+                is_new = true;
+            } else if line.starts_with("deleted file mode ") {
+                is_deleted = true;
+            } else if let Some(from) = line.strip_prefix("rename from ") {
+                rename_from = Some(unquote_diff_path(from));
+            } else if let Some(to) = line.strip_prefix("rename to ") {
+                rename_to = Some(unquote_diff_path(to));
+            } else if let Some(raw_minus) = line.strip_prefix("--- ") {
+                let target = raw_minus.split('\t').next().unwrap_or(raw_minus).trim();
+                if target == "/dev/null" {
+                    is_new = true;
+                } else {
+                    minus_path = clean_header_path(raw_minus, Some("a/"));
+                }
+            } else if let Some(raw_plus) = line.strip_prefix("+++ ") {
+                let target = raw_plus.split('\t').next().unwrap_or(raw_plus).trim();
+                if target == "/dev/null" {
+                    is_deleted = true;
+                } else {
+                    plus_path = clean_header_path(raw_plus, Some("b/"));
+                }
+            }
+            continue;
+        }
+
+        if line.starts_with('+') {
+            additions = additions.saturating_add(1);
+        } else if line.starts_with('-') {
+            deletions = deletions.saturating_add(1);
+        }
+    }
+
+    let (status, path, old_path) = if rename_from.is_some() || rename_to.is_some() {
+        let old = rename_from.or(minus_path).or(git_old_path);
+        let new = rename_to.or(plus_path).or(git_new_path).unwrap_or_default();
+        ("renamed".to_string(), new, old)
+    } else if is_new {
+        let new = plus_path
+            .or(git_new_path)
+            .or(git_old_path)
+            .unwrap_or_default();
+        ("added".to_string(), new, None)
+    } else if is_deleted {
+        let old = minus_path
+            .or(git_old_path)
+            .or(git_new_path)
+            .unwrap_or_default();
+        ("deleted".to_string(), old, None)
+    } else {
+        let target = plus_path
+            .or(git_new_path)
+            .or(minus_path)
+            .or(git_old_path)
+            .unwrap_or_default();
+        ("modified".to_string(), target, None)
+    };
+
+    if path.is_empty() {
+        return None;
+    }
+
+    Some(FileDiffEntry {
+        path,
+        old_path,
+        status,
+        unified_diff: lines.join("\n"),
+        additions,
+        deletions,
+    })
+}
+
+/// 将标准 `git diff` / unified diff 文本解析为逐文件结构化变更列表。
+pub fn parse_unified_diff(raw: &str) -> Vec<FileDiffEntry> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let normalized: Vec<&str> = raw
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+
+    let git_starts: Vec<usize> = normalized
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| line.starts_with("diff --git ").then_some(idx))
+        .collect();
+
+    let mut entries = Vec::new();
+    if !git_starts.is_empty() {
+        for (pos, &start) in git_starts.iter().enumerate() {
+            let end = git_starts
+                .get(pos + 1)
+                .copied()
+                .unwrap_or(normalized.len());
+            if let Some(entry) = parse_file_block(&normalized[start..end]) {
+                entries.push(entry);
+            }
+        }
+        return entries;
+    }
+
+    // 兜底兼容无 `diff --git` 头的纯 unified diff（按成对 `--- ` / `+++ ` 切分）。
+    let mut plain_starts = Vec::new();
+    for idx in 0..normalized.len() {
+        if normalized[idx].starts_with("--- ")
+            && normalized
+                .get(idx + 1)
+                .is_some_and(|next| next.starts_with("+++ "))
+        {
+            plain_starts.push(idx);
+        }
+    }
+    for (pos, &start) in plain_starts.iter().enumerate() {
+        let end = plain_starts
+            .get(pos + 1)
+            .copied()
+            .unwrap_or(normalized.len());
+        if let Some(entry) = parse_file_block(&normalized[start..end]) {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_unified_diff;
+
+    #[test]
+    fn parses_added_modified_deleted_and_renamed_files() {
+        let raw = "\
+diff --git a/src/new.rs b/src/new.rs
+new file mode 100644
+--- /dev/null
++++ b/src/new.rs
+@@ -0,0 +1,2 @@
++pub fn ok() {}
++pub fn hi() {}
+diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,2 +1,2 @@
+-let x = 1;
++let x = 2;
+ let y = 3;
+diff --git a/src/removed.rs b/src/removed.rs
+deleted file mode 100644
+--- a/src/removed.rs
++++ /dev/null
+@@ -1,2 +0,0 @@
+-fn dead_one() {}
+-fn dead_two() {}
+diff --git a/src/old.rs b/src/moved.rs
+similarity index 100%
+rename from src/old.rs
+rename to src/moved.rs
+";
+        let files = parse_unified_diff(raw);
+        assert_eq!(files.len(), 4);
+
+        assert_eq!(files[0].status, "added");
+        assert_eq!(files[0].path, "src/new.rs");
+        assert_eq!(files[0].old_path, None);
+        assert_eq!((files[0].additions, files[0].deletions), (2, 0));
+
+        assert_eq!(files[1].status, "modified");
+        assert_eq!(files[1].path, "src/a.rs");
+        assert_eq!(files[1].old_path, None);
+        assert_eq!((files[1].additions, files[1].deletions), (1, 1));
+
+        assert_eq!(files[2].status, "deleted");
+        assert_eq!(files[2].path, "src/removed.rs");
+        assert_eq!(files[2].old_path, None);
+        assert_eq!((files[2].additions, files[2].deletions), (0, 2));
+
+        assert_eq!(files[3].status, "renamed");
+        assert_eq!(files[3].old_path.as_deref(), Some("src/old.rs"));
+        assert_eq!(files[3].path, "src/moved.rs");
+        assert_eq!((files[3].additions, files[3].deletions), (0, 0));
+    }
+
+    #[test]
+    fn skips_header_markers_and_handles_empty_or_crlf_input() {
+        assert!(parse_unified_diff("").is_empty());
+        assert!(parse_unified_diff("   \n\t\r\n").is_empty());
+
+        let raw = "diff --git a/src/lib.rs b/src/lib.rs\r\n\
+--- a/src/lib.rs\r\n\
++++ b/src/lib.rs\r\n\
+@@ -1,3 +1,4 @@\r\n\
+ // +++ not a header\r\n\
+-old\r\n\
++new\r\n\
++++plus_prefixed_line\r\n\
+\\ No newline at end of file\r\n";
+        let files = parse_unified_diff(raw);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].status, "modified");
+        assert_eq!(files[0].path, "src/lib.rs");
+        assert_eq!(files[0].additions, 2);
+        assert_eq!(files[0].deletions, 1);
+        assert!(files[0].unified_diff.contains("@@ -1,3 +1,4 @@"));
+    }
+
+    #[test]
+    fn detects_added_and_deleted_by_dev_null_without_mode_lines() {
+        let raw = "\
+diff --git a/foo.txt b/foo.txt
+--- /dev/null
++++ b/foo.txt
+@@ -0,0 +1 @@
++hello
+diff --git a/bar.txt b/bar.txt
+--- a/bar.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+";
+        let files = parse_unified_diff(raw);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].status, "added");
+        assert_eq!(files[0].path, "foo.txt");
+        assert_eq!(files[1].status, "deleted");
+        assert_eq!(files[1].path, "bar.txt");
+    }
+
+    #[test]
+    fn parses_plain_unified_diff_without_git_header() {
+        let raw = "\
+--- a/plain.rs\t2027-01-01 00:00:00
++++ b/plain.rs\t2027-01-02 00:00:00
+@@ -1,1 +1,2 @@
+-old();
++new_one();
++new_two();
+";
+        let files = parse_unified_diff(raw);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].status, "modified");
+        assert_eq!(files[0].path, "plain.rs");
+        assert_eq!((files[0].additions, files[0].deletions), (2, 1));
+    }
+}

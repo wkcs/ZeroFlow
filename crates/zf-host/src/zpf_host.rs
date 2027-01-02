@@ -295,7 +295,7 @@ loader = "native"
 [contracts]
 "zeroflow.hook" = "^2.0"
 "zeroflow.vcs" = "^1.0"
-"zeroflow.runtime" = "^3.1"
+"zeroflow.runtime" = "^3.2"
 "zeroflow.market" = "^1.0"
 "zeroflow.checker" = "^1.0"
 "zeroflow.notifier" = "^1.0"
@@ -310,7 +310,7 @@ interface = "zeroflow.hook/interceptor@^2.0"
 interface = "zeroflow.vcs/vcs@^1.0"
 
 [[requires]]
-interface = "zeroflow.runtime/adapter@^3.1"
+interface = "zeroflow.runtime/adapter@^3.2"
 cardinality = "many"
 when = "lazy"
 

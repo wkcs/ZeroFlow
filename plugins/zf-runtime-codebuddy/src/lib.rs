@@ -1,4 +1,4 @@
-//! Tencent CodeBuddy CLI Runtime v3 适配器（`zeroflow:runtime@3.1.0`）。
+//! Tencent CodeBuddy CLI Runtime v3 适配器（`zeroflow:runtime@3.2.0`）。
 //! 支持长驻 `stream-json` 多轮热会话、真实原生 `--permission-mode` 透传（彻底清除硬编码 `bypassPermissions`
 //! 与盲放 `control_request`）、PlainChat 放开 Plan 工具，以及基于 `parent_tool_use_id` 的嵌套 Subagent 归因。
 
@@ -68,6 +68,13 @@ pub fn codebuddy_capabilities(supports_reasoning_effort: bool) -> RuntimeCapabil
             session_start: true,
             pre_compact: false,
         },
+        rewind: zf_contracts::zeroflow_runtime::types::RewindSupport::None,
+        supports_staged_rewind: false,
+        side_question: zf_contracts::zeroflow_runtime::types::SideQuestionMode::None,
+        supports_turn_diff: false,
+        supports_auto_compaction_toggle: false,
+        supports_native_followup_queue: false,
+        supports_queue_mode: false,
     }
 }
 

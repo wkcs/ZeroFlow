@@ -1,4 +1,4 @@
-//! Claude Code CLI Runtime v3 适配器（`zeroflow:runtime@3.1.0`）。
+//! Claude Code CLI Runtime v3 适配器（`zeroflow:runtime@3.2.0`）。
 //! 支持长驻 `stream-json` 多轮热会话、原生 5 档权限模式动态探测与阶梯热切、
 //! 双向 `control_request`/`control_response` 实时审批（含 `ExitPlanMode` 与 `AskUserQuestion`）、
 //! 以及基于 `parent_tool_use_id` 的嵌套 Subagent 与乱序帧原地合并。
@@ -228,6 +228,13 @@ pub fn claude_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability
             session_start: true,
             pre_compact: true,
         },
+        rewind: zf_contracts::zeroflow_runtime::types::RewindSupport::None,
+        supports_staged_rewind: false,
+        side_question: zf_contracts::zeroflow_runtime::types::SideQuestionMode::None,
+        supports_turn_diff: false,
+        supports_auto_compaction_toggle: false,
+        supports_native_followup_queue: false,
+        supports_queue_mode: false,
     }
 }
 

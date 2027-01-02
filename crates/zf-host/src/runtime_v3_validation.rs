@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zf_contracts::zeroflow_runtime::types::{
-    ModelDescriptor, OptionKind, PermissionModeDescriptor, RuntimeInfo, SlashCommandDescriptor,
+    ModelDescriptor, OptionKind, PermissionModeDescriptor, RewindSupport, RuntimeInfo,
+    SideQuestionMode, SlashCommandDescriptor, SteeringMode,
 };
 
 /// 校验运行时上报的 `RuntimeInfo`，防止虚标能力、重复权限模式 ID 或非法安全秩。
@@ -50,6 +51,23 @@ pub fn validate_runtime_info(info: &RuntimeInfo) -> Result<(), Vec<String>> {
     if info.capabilities.supports_compact_instructions && !info.capabilities.supports_compact {
         errs.push(
             "能力虚标: supports_compact_instructions=true 但 supports_compact=false".to_string(),
+        );
+    }
+    if info.capabilities.supports_staged_rewind && info.capabilities.rewind == RewindSupport::None {
+        errs.push("能力虚标: supports_staged_rewind=true 但 rewind=none".to_string());
+    }
+    if info.capabilities.side_question == SideQuestionMode::EphemeralFork
+        && !info.capabilities.supports_fork
+    {
+        errs.push("能力虚标: side_question=ephemeral-fork 但 supports_fork=false".to_string());
+    }
+    if info.capabilities.supports_queue_mode
+        && !info.capabilities.supports_native_followup_queue
+        && info.capabilities.steering == SteeringMode::None
+    {
+        errs.push(
+            "能力虚标: supports_queue_mode=true 但 supports_native_followup_queue=false 且 steering=none"
+                .to_string(),
         );
     }
 
@@ -248,7 +266,7 @@ pub fn decorate_runtime_plugin_install_err(
     format!("向 ZPF 内核安装插件 `{plugin_name}` 失败: {msg}{hint}")
 }
 
-const EXPECTED_RUNTIME_ADAPTER_INTERFACE: &str = "zeroflow.runtime/adapter@3.1.0";
+const EXPECTED_RUNTIME_ADAPTER_INTERFACE: &str = "zeroflow.runtime/adapter@3.2.0";
 
 /// 判断已安装插件是否对应目标 `runtime_id`（显式声明非空 `runtime` 属性时以该属性为准，不再回退插件名）。
 fn plugin_matches_runtime_id(plugin: &crate::zpf_host::PluginDescriptor, runtime_id: &str) -> bool {
@@ -289,7 +307,7 @@ pub fn decorate_runtime_adapter_lookup_err(
         Some((p, iface))
     }) {
         return format!(
-            "查找 Runtime `{runtime_id}` 失败：已安装插件 `{}` 声明的契约接口为 `{outdated_iface}`，与宿主要求的 `zeroflow:runtime@3.1.0` 不一致，请运行 `node scripts/build-plugins.mjs` 重新构建插件: {err}",
+            "查找 Runtime `{runtime_id}` 失败：已安装插件 `{}` 声明的契约接口为 `{outdated_iface}`，与宿主要求的 `zeroflow:runtime@3.2.0` 不一致，请运行 `node scripts/build-plugins.mjs` 重新构建插件: {err}",
             plugin.name
         );
     }
@@ -366,8 +384,8 @@ mod tests {
     use super::*;
     use zf_contracts::zeroflow_runtime::types::{
         AuthState, AuthStatus, HookCapabilities, OptionChoice, OptionConflict, OptionDescriptor,
-        OptionRole, PermissionEnforcement, RuntimeCapability, SkillDeliveryMode, SteeringMode,
-        TransportMode,
+        OptionRole, PermissionEnforcement, RewindSupport, RuntimeCapability, SideQuestionMode,
+        SkillDeliveryMode, SteeringMode, TransportMode,
     };
 
     fn mode(id: &str, rank: u8, is_plan: bool) -> PermissionModeDescriptor {
@@ -422,6 +440,13 @@ mod tests {
                     session_start: true,
                     pre_compact: true,
                 },
+                rewind: RewindSupport::None,
+                supports_staged_rewind: false,
+                side_question: SideQuestionMode::None,
+                supports_turn_diff: false,
+                supports_auto_compaction_toggle: false,
+                supports_native_followup_queue: false,
+                supports_queue_mode: false,
             },
             permission_modes: vec![
                 mode("default", 1, false),
@@ -476,6 +501,23 @@ mod tests {
         assert!(errs
             .iter()
             .any(|e| e.contains("supports_compact_instructions")));
+    }
+
+    #[test]
+    fn rejects_inflated_v3_2_capabilities() {
+        let mut info = sample_runtime_info();
+        info.capabilities.rewind = RewindSupport::None;
+        info.capabilities.supports_staged_rewind = true;
+        info.capabilities.supports_fork = false;
+        info.capabilities.side_question = SideQuestionMode::EphemeralFork;
+        info.capabilities.supports_native_followup_queue = false;
+        info.capabilities.steering = SteeringMode::None;
+        info.capabilities.supports_queue_mode = true;
+
+        let errs = validate_runtime_info(&info).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("supports_staged_rewind")));
+        assert!(errs.iter().any(|e| e.contains("side_question")));
+        assert!(errs.iter().any(|e| e.contains("supports_queue_mode")));
     }
 
     #[test]
@@ -772,16 +814,16 @@ mod tests {
     #[test]
     fn decorates_runtime_adapter_lookup_err_for_stale_contract_and_missing_plugin() {
         let plugins = vec![
-            sample_plugin("zf.runtime.codex", Some("codex"), "zeroflow.runtime/adapter@3.0.0"),
+            sample_plugin("zf.runtime.codex", Some("codex"), "zeroflow.runtime/adapter@3.1.0"),
             sample_plugin("zf.runtime.claude", None, "zeroflow.runtime/adapter@3.0.0"),
-            sample_plugin("zf.runtime.pi", Some("pi"), "zeroflow.runtime/adapter@3.1.0"),
+            sample_plugin("zf.runtime.pi", Some("pi"), "zeroflow.runtime/adapter@3.2.0"),
         ];
 
-        // 1. 按 runtime 属性命中旧版 @3.0.0 插件
+        // 1. 按 runtime 属性命中旧版 @3.1.0 插件
         let stale_codex = decorate_runtime_adapter_lookup_err("codex", &plugins, "not found");
         assert!(stale_codex.contains("zf.runtime.codex"));
-        assert!(stale_codex.contains("zeroflow.runtime/adapter@3.0.0"));
-        assert!(stale_codex.contains("zeroflow:runtime@3.1.0"));
+        assert!(stale_codex.contains("zeroflow.runtime/adapter@3.1.0"));
+        assert!(stale_codex.contains("zeroflow:runtime@3.2.0"));
         assert!(stale_codex.contains("node scripts/build-plugins.mjs"));
 
         // 2. 按插件名约定 zf.runtime.claude 命中 claude-code
@@ -794,7 +836,7 @@ mod tests {
         assert!(missing.contains("请确认对应运行时插件已动态加载"));
         assert!(!missing.contains("node scripts/build-plugins.mjs"));
 
-        // 4. 接口已是 @3.1.0 时不误报为旧版契约
+        // 4. 接口已是 @3.2.0 时不误报为旧版契约
         let current = decorate_runtime_adapter_lookup_err("pi", &plugins, "not found");
         assert!(current.contains("请确认对应运行时插件已动态加载"));
         assert!(!current.contains("node scripts/build-plugins.mjs"));

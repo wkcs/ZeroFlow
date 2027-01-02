@@ -17,8 +17,10 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, InteractionMode, OptionPatch, OptionUpdateOutcome, PermissionReply,
-    PermissionReplyDecision, SessionHealth, SessionOpenSpec, TurnRequest,
+    AgentEvent, AttachmentItem, ForkRequest, ForkResult, InteractionMode, OptionPatch,
+    OptionUpdateOutcome, PermissionReply, PermissionReplyDecision, QueueDeliveryMode,
+    RewindRequest, RewindResult, SessionHealth, SessionOpenSpec, SideQuestionRequest,
+    SideQuestionResult, TurnDiffEvent, TurnRequest,
 };
 use zf_runtime_kit::acp_v3::{pump_event_receiver_to_typed_sender, EventHub};
 use zf_runtime_kit::proc::{
@@ -43,7 +45,7 @@ use self::core::{
 };
 use self::protocol::handle_stdout_json_line;
 
-/// 长驻 Claude Code v3 热会话对象，实现 `zeroflow:runtime@3.1.0` 的 `AgentSessionResource`。
+/// 长驻 Claude Code v3 热会话对象，实现 `zeroflow:runtime@3.2.0` 的 `AgentSessionResource`。
 pub struct ClaudeWarmSession {
     core: Arc<ClaudeWarmCore>,
     event_rx: Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
@@ -842,6 +844,46 @@ impl AgentSessionResource for ClaudeWarmSession {
                 "停止 Claude 子代理 `{target_id}` 失败: {err}"
             ))),
         }
+    }
+
+    async fn fork(&self, _req: ForkRequest) -> zpf_sdk::Result<WitResult<ForkResult, String>> {
+        Ok(WitResult::Err("Claude Code 当前不支持原生会话分叉".into()))
+    }
+
+    async fn rewind(&self, _req: RewindRequest) -> zpf_sdk::Result<WitResult<RewindResult, String>> {
+        Ok(WitResult::Err("Claude Code 当前不支持原生会话回退".into()))
+    }
+
+    async fn enqueue_followup(
+        &self,
+        _message: String,
+        _attachments: Vec<AttachmentItem>,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err("Claude Code 当前不支持原生跟进队列".into()))
+    }
+
+    async fn configure_queue(
+        &self,
+        _steering_mode: Option<QueueDeliveryMode>,
+        _followup_mode: Option<QueueDeliveryMode>,
+        _clear: bool,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err("Claude Code 当前不支持原生队列策略配置".into()))
+    }
+
+    async fn set_auto_compaction(&self, _enabled: bool) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err("Claude Code 当前不支持自动压缩开关".into()))
+    }
+
+    async fn ask_side_question(
+        &self,
+        _req: SideQuestionRequest,
+    ) -> zpf_sdk::Result<WitResult<SideQuestionResult, String>> {
+        Ok(WitResult::Err("Claude Code 当前不支持原生支线问答".into()))
+    }
+
+    async fn get_session_diff(&self) -> zpf_sdk::Result<WitResult<Option<TurnDiffEvent>, String>> {
+        Ok(WitResult::Err("Claude Code 当前不支持原生会话 Diff 查询".into()))
     }
 
     async fn health_check(&self) -> zpf_sdk::Result<SessionHealth> {
