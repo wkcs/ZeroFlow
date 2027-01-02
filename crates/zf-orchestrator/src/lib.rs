@@ -4,7 +4,10 @@ pub mod execenv;
 pub mod handoff_briefing;
 pub mod ipc_handler;
 pub mod orchestrator;
+pub mod orchestrator_native_ops;
 pub mod orchestrator_runtime_v3;
+#[cfg(test)]
+mod orchestrator_native_ops_tests;
 pub mod permission_gateway;
 pub mod physical_lock;
 pub(crate) mod runtime_v3_bridge;
@@ -34,6 +37,10 @@ pub use orchestrator::{
     OrchestratorError, OrchestratorService, RecordedToolCall, RecordedWorkEntry, RunOutcome,
     ScopeAdvanceOutcome, StoredChatAttachment, SupervisedRunOutcome, UsageRecordedCallback,
     UsageRecordedEvent,
+};
+pub use orchestrator_native_ops::{
+    FlowRuntimeV3State, ForkOrchestratorOutcome, QueueModesSnapshot, RewindOrchestratorOutcome,
+    SideQuestionOutcome,
 };
 pub use orchestrator_runtime_v3::{
     extra_options_map_to_values, filter_real_extra_options, merge_extra_options_into_map,

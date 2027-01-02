@@ -5,10 +5,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use tokio::sync::watch;
 use zf_contracts::zeroflow_runtime::adapter::{AdapterClient, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, PermissionReply, PermissionReplyDecision, SessionOpenSpec, TurnRequest,
+    AgentEvent, CheckpointRef, CompactionPhase, CompactionStatusEvent, ContextUsageSnapshot,
+    FileDiffEntry, PermissionReply, PermissionReplyDecision, SessionOpenSpec, TurnDiffEvent,
+    TurnRequest,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
@@ -41,7 +44,84 @@ pub(crate) struct TurnStreamAccumulator {
     pub last_input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
+    /// 本轮观测到的最新原生上下文占用快照。
+    pub latest_context_usage: Option<ContextUsageSnapshot>,
+    /// 本轮捕获到的原生检查点列表（按 checkpoint_id 去重更新）。
+    pub checkpoints: Vec<CheckpointRef>,
+    /// 本轮捕获到的原生轮次/会话 Diff 事件列表。
+    pub turn_diffs: Vec<TurnDiffEvent>,
     record_events: bool,
+}
+
+/// 将 `CompactionPhase` 规范映射为前后端统一的 kebab/snake 枚举串。
+pub(crate) fn compaction_phase_str(phase: CompactionPhase) -> &'static str {
+    match phase {
+        CompactionPhase::Started => "started",
+        CompactionPhase::Delta => "delta",
+        CompactionPhase::Completed => "completed",
+        CompactionPhase::Failed => "failed",
+    }
+}
+
+/// 将 `ContextUsageSnapshot` 序列化为带 UTC 时间戳的流式 JSON 载荷。
+pub(crate) fn serialize_context_usage_delta(snap: &ContextUsageSnapshot, updated_at: &str) -> String {
+    serde_json::json!({
+        "used_tokens": snap.used_tokens,
+        "context_window": snap.context_window,
+        "auto_compact_window": snap.auto_compact_window,
+        "cache_read_tokens": snap.cache_read_tokens,
+        "cache_write_tokens": snap.cache_write_tokens,
+        "breakdown_json": snap.breakdown_json,
+        "updated_at": updated_at,
+    })
+    .to_string()
+}
+
+/// 将 `FileDiffEntry` 列表序列化为标准化 JSON 数组（同时用于流式 delta 与 `turn_diffs.files_json`）。
+pub(crate) fn serialize_file_diff_entries_value(files: &[FileDiffEntry]) -> serde_json::Value {
+    serde_json::Value::Array(
+        files
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "path": f.path,
+                    "old_path": f.old_path,
+                    "status": f.status,
+                    "unified_diff": f.unified_diff,
+                    "additions": f.additions,
+                    "deletions": f.deletions,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// 将 `TurnDiffEvent` 序列化为带 UTC 时间戳的流式 JSON 载荷。
+pub(crate) fn serialize_turn_diff_delta(diff: &TurnDiffEvent, updated_at: &str) -> String {
+    serde_json::json!({
+        "turn_id": diff.turn_id,
+        "unified_diff": diff.unified_diff,
+        "files": serialize_file_diff_entries_value(&diff.files),
+        "is_cumulative": diff.is_cumulative,
+        "updated_at": updated_at,
+    })
+    .to_string()
+}
+
+/// 将 `CompactionStatusEvent` 序列化为带 UTC 时间戳的流式 JSON 载荷。
+pub(crate) fn serialize_compaction_status_delta(
+    st: &CompactionStatusEvent,
+    updated_at: &str,
+) -> String {
+    serde_json::json!({
+        "phase": compaction_phase_str(st.phase),
+        "summary": st.summary,
+        "error": st.error,
+        "pre_tokens": st.pre_tokens,
+        "post_tokens": st.post_tokens,
+        "updated_at": updated_at,
+    })
+    .to_string()
 }
 
 impl TurnStreamAccumulator {
@@ -66,6 +146,9 @@ impl TurnStreamAccumulator {
             last_input_tokens: 0,
             output_tokens: 0,
             cache_read_tokens: 0,
+            latest_context_usage: None,
+            checkpoints: Vec::new(),
+            turn_diffs: Vec::new(),
             record_events,
         }
     }
@@ -413,6 +496,61 @@ impl TurnStreamAccumulator {
                 self.output_tokens = self.output_tokens.saturating_add(u.output_tokens);
                 self.cache_read_tokens = self.cache_read_tokens.saturating_add(u.cache_read_tokens);
             }
+            AgentEvent::ContextUsage(snap) => {
+                self.latest_context_usage = Some(snap.clone());
+                self.last_input_tokens = self.last_input_tokens.max(snap.used_tokens);
+                let now = Utc::now().to_rfc3339();
+                emit(
+                    "context_usage",
+                    None,
+                    None,
+                    None,
+                    None,
+                    serialize_context_usage_delta(snap, &now),
+                );
+            }
+            AgentEvent::CheckpointRecorded(cp) => {
+                if let Some(existing) = self
+                    .checkpoints
+                    .iter_mut()
+                    .find(|c| c.checkpoint_id == cp.checkpoint_id)
+                {
+                    *existing = cp.clone();
+                } else {
+                    self.checkpoints.push(cp.clone());
+                }
+            }
+            AgentEvent::TurnDiff(diff) => {
+                if let Some(existing) = self
+                    .turn_diffs
+                    .iter_mut()
+                    .find(|d| d.turn_id == diff.turn_id)
+                {
+                    *existing = diff.clone();
+                } else {
+                    self.turn_diffs.push(diff.clone());
+                }
+                let now = Utc::now().to_rfc3339();
+                emit(
+                    "turn_diff",
+                    None,
+                    None,
+                    None,
+                    None,
+                    serialize_turn_diff_delta(diff, &now),
+                );
+            }
+            AgentEvent::CompactionStatus(st) => {
+                let now = Utc::now().to_rfc3339();
+                emit(
+                    "compaction_status",
+                    None,
+                    None,
+                    None,
+                    Some(st.phase == CompactionPhase::Failed),
+                    serialize_compaction_status_delta(st, &now),
+                );
+            }
             AgentEvent::Warning(w) => {
                 self.push_system_note(format!("[WARN] {w}"), false, "system", emit);
             }
@@ -636,6 +774,29 @@ pub(crate) async fn run_ephemeral_single_turn(
         },
     );
 
+    // 取消安全回收守卫：即使外部调用 Future 被取消或早退，也会在 Drop 中后台触发临时会话 close()，零资源泄漏
+    struct EphemeralCloseGuard {
+        session: Option<Arc<AgentSession>>,
+    }
+    impl Drop for EphemeralCloseGuard {
+        fn drop(&mut self) {
+            if let Some(sess) = self.session.take() {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            sess.close(InvokeOpts::default()),
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+    }
+    let mut close_guard = EphemeralCloseGuard {
+        session: Some(Arc::clone(&session)),
+    };
+
     let rx = match tokio::time::timeout_at(
         total_deadline,
         session.events(InvokeOpts::default()),
@@ -644,6 +805,7 @@ pub(crate) async fn run_ephemeral_single_turn(
     {
         Ok(Ok(rx)) => rx,
         Ok(Err(err)) => {
+            close_guard.session = None;
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 session.close(InvokeOpts::default()),
@@ -652,6 +814,7 @@ pub(crate) async fn run_ephemeral_single_turn(
             return Err(err.to_string());
         }
         Err(_) => {
+            close_guard.session = None;
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 session.close(InvokeOpts::default()),
@@ -669,6 +832,7 @@ pub(crate) async fn run_ephemeral_single_turn(
     {
         Ok(Ok(WitResult::Ok(tid))) => tid,
         Ok(Ok(WitResult::Err(err))) => {
+            close_guard.session = None;
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 session.close(InvokeOpts::default()),
@@ -677,6 +841,7 @@ pub(crate) async fn run_ephemeral_single_turn(
             return Err(err);
         }
         Ok(Err(err)) => {
+            close_guard.session = None;
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 session.close(InvokeOpts::default()),
@@ -685,6 +850,7 @@ pub(crate) async fn run_ephemeral_single_turn(
             return Err(err.to_string());
         }
         Err(_) => {
+            close_guard.session = None;
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 session.close(InvokeOpts::default()),
@@ -745,6 +911,7 @@ pub(crate) async fn run_ephemeral_single_turn(
             session.interrupt_turn(turn_id, true, InvokeOpts::default()),
         )
         .await;
+        close_guard.session = None;
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             session.close(InvokeOpts::default()),
@@ -753,6 +920,7 @@ pub(crate) async fn run_ephemeral_single_turn(
         return Ok(None);
     }
 
+    close_guard.session = None;
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
         session.close(InvokeOpts::default()),

@@ -15,11 +15,11 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, AuthState, AuthStatus, EnvPair, ForkRequest, ForkResult,
-    HookCapabilities, ModelDescriptor, OptionPatch, OptionUpdateOutcome, PermissionEnforcement,
-    PermissionModeDescriptor, PermissionReply, QueueDeliveryMode, RewindRequest, RewindResult,
-    RewindSupport, RuntimeCapability, RuntimeInfo, SessionHealth, SessionOpenSpec,
-    SideQuestionMode, SideQuestionRequest, SideQuestionResult, SkillDeliveryMode,
+    AgentEvent, AttachmentItem, AuthState, AuthStatus, CheckpointRef, EnvPair, ForkRequest,
+    ForkResult, HookCapabilities, ModelDescriptor, OptionPatch, OptionUpdateOutcome,
+    PermissionEnforcement, PermissionModeDescriptor, PermissionReply, QueueDeliveryMode,
+    RewindRequest, RewindResult, RewindSupport, RuntimeCapability, RuntimeInfo, SessionHealth,
+    SessionOpenSpec, SideQuestionMode, SideQuestionRequest, SideQuestionResult, SkillDeliveryMode,
     SlashCommandDescriptor, SteeringMode, TextChunkEvent, TokenUsage, ToolFinishedEvent,
     ToolStartedEvent, TransportMode, TurnDiffEvent, TurnRequest, TurnTerminalEvent,
 };
@@ -339,6 +339,14 @@ impl AgentSessionResource for RecordingStubSession {
                 StubAction::Succeed { session_id, reply } => {
                     *bound_slot.lock().unwrap() = Some(session_id.clone());
                     emit(AgentEvent::SessionBound(session_id));
+                    emit(AgentEvent::CheckpointRecorded(CheckpointRef {
+                        checkpoint_id: format!("cp-{runtime_id}-{tid}"),
+                        turn_id: tid.clone(),
+                        user_message_id: None,
+                        fingerprint: None,
+                        occurrence: None,
+                        includes_files: false,
+                    }));
                     emit(AgentEvent::TextDelta(TextChunkEvent {
                         turn_id: tid.clone(),
                         subagent_id: None,
@@ -364,6 +372,14 @@ impl AgentSessionResource for RecordingStubSession {
                 } => {
                     *bound_slot.lock().unwrap() = Some(session_id.clone());
                     emit(AgentEvent::SessionBound(session_id));
+                    emit(AgentEvent::CheckpointRecorded(CheckpointRef {
+                        checkpoint_id: format!("cp-{runtime_id}-{tid}"),
+                        turn_id: tid.clone(),
+                        user_message_id: None,
+                        fingerprint: None,
+                        occurrence: None,
+                        includes_files: false,
+                    }));
                     for (idx, (name, target, is_err, output)) in tools.iter().enumerate() {
                         let cid = format!("call-{}-{}", runtime_id, idx + 1);
                         emit(AgentEvent::ToolStarted(ToolStartedEvent {
@@ -539,8 +555,19 @@ impl AgentSessionResource for RecordingStubSession {
         Ok(WitResult::Err("RecordingStubSession 当前不支持原生分叉".into()))
     }
 
-    async fn rewind(&self, _req: RewindRequest) -> Result<WitResult<RewindResult, String>> {
-        Ok(WitResult::Err("RecordingStubSession 当前不支持原生回退".into()))
+    async fn rewind(&self, req: RewindRequest) -> Result<WitResult<RewindResult, String>> {
+        if req.revert_files {
+            return Ok(WitResult::Err(
+                "RecordingStubSession 仅支持回退会话历史（history-only）".into(),
+            ));
+        }
+        Ok(WitResult::Ok(RewindResult {
+            new_session_id: None,
+            files_reverted: false,
+            staged: false,
+            reverted_files: Vec::new(),
+            summary: None,
+        }))
     }
 
     async fn enqueue_followup(
@@ -653,7 +680,7 @@ impl Adapter for RecordingStubAdapter {
                     session_start: true,
                     pre_compact: true,
                 },
-                rewind: RewindSupport::None,
+                rewind: RewindSupport::HistoryOnly,
                 supports_staged_rewind: false,
                 side_question: SideQuestionMode::None,
                 supports_turn_diff: false,
@@ -833,6 +860,7 @@ fn stub_scan_json(model_id: &str, context_window: u32) -> String {
             "supports_tool_policy": true,
             "supports_reasoning_effort": false,
             "supports_compact": false,
+            "rewind": "history-only",
             "skill_delivery": "native-roots",
             "instructions_each_start": true,
             "hooks": {
