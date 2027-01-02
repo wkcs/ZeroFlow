@@ -155,12 +155,16 @@ impl ClaudeWarmSession {
             hub,
             alive: AtomicBool::new(true),
             busy: AtomicBool::new(false),
+            finishing_turn: AtomicBool::new(false),
             rewinding: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             bound_session_id: std::sync::Mutex::new(None),
             cli_version: std::sync::Mutex::new(None),
             cached_auto_compact_window: std::sync::Mutex::new(None),
+            last_context_window: AtomicU64::new(0),
             last_context_usage: std::sync::Mutex::new(None),
+            context_epoch: AtomicU64::new(1),
+            last_refresh_epoch: AtomicU64::new(0),
             supports_get_context_usage: AtomicBool::new(true),
             recorded_checkpoints: std::sync::Mutex::new(HashSet::new()),
             active_turn: std::sync::Mutex::new(None),
@@ -307,7 +311,7 @@ impl ClaudeWarmSession {
             if self.core.rewinding.load(Ordering::SeqCst) {
                 return Err("当前正在执行 Claude 会话回退，请等待完成后再发起新轮次".into());
             }
-            if active.is_some() {
+            if active.is_some() || self.core.finishing_turn.load(Ordering::SeqCst) {
                 return Err("当前已有进行中的 Claude 轮次，请等待结束或使用 steer".into());
             }
             *active = Some(ActiveTurnState::new(
@@ -316,6 +320,7 @@ impl ClaudeWarmSession {
                 compact_done_tx,
             ));
             self.core.busy.store(true, Ordering::SeqCst);
+            self.core.bump_context_epoch();
         }
 
         let rollback_turn = || {
@@ -326,7 +331,11 @@ impl ClaudeWarmSession {
                 .unwrap_or_else(|e| e.into_inner());
             if active.as_ref().is_some_and(|cur| cur.turn_id == turn_id) {
                 *active = None;
-                self.core.busy.store(false, Ordering::SeqCst);
+                if !self.core.finishing_turn.load(Ordering::SeqCst)
+                    && !self.core.rewinding.load(Ordering::SeqCst)
+                {
+                    self.core.busy.store(false, Ordering::SeqCst);
+                }
             }
         };
 
@@ -822,8 +831,10 @@ impl AgentSessionResource for ClaudeWarmSession {
         }
         match rx.await {
             Ok(Ok(())) => {
-                // 压缩完成后按需刷新真实上下文占用与分项明细（旧版 CLI 不支持时静默跳过）
-                native_ops::refresh_context_usage_if_supported(&self.core).await;
+                // 压缩完成后先清除压缩前缓存快照并递增世代，防止继承过期的 cache_read/write_tokens，再按需刷新真实上下文占用
+                self.core.clear_last_context_usage_snapshot();
+                let epoch = self.core.bump_context_epoch();
+                native_ops::refresh_context_usage_if_supported(&self.core, epoch).await;
                 Ok(WitResult::Ok(()))
             }
             Ok(Err(err)) => Ok(WitResult::Err(err)),
@@ -1035,12 +1046,16 @@ impl ClaudeWarmSession {
             hub,
             alive: AtomicBool::new(true),
             busy: AtomicBool::new(true),
+            finishing_turn: AtomicBool::new(false),
             rewinding: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             bound_session_id: std::sync::Mutex::new(None),
             cli_version: std::sync::Mutex::new(None),
             cached_auto_compact_window: std::sync::Mutex::new(None),
+            last_context_window: AtomicU64::new(0),
             last_context_usage: std::sync::Mutex::new(None),
+            context_epoch: AtomicU64::new(1),
+            last_refresh_epoch: AtomicU64::new(0),
             supports_get_context_usage: AtomicBool::new(false),
             recorded_checkpoints: std::sync::Mutex::new(HashSet::new()),
             active_turn: std::sync::Mutex::new(Some(ActiveTurnState::new(

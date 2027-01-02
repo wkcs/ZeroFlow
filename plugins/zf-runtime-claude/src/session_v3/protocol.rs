@@ -22,7 +22,28 @@ use super::core::{
     ClaudeWarmCore, PendingPermissionEntry, PendingUserInputEntry, TurnOutcome,
 };
 
-/// 仅从 CLI 真实上报的 JSON 字段提取自动压缩阈值（`auto_compact_window`），绝不硬编码编造默认比例。
+/// 从显式 `autoCompact` / `auto_compact` 专用子对象内提取自动压缩阈值（允许短键 `window` / `threshold` / `tokens`）。
+fn extract_from_auto_compact_object(obj: &serde_json::Map<String, Value>) -> Option<u64> {
+    for key in [
+        "window",
+        "threshold",
+        "tokens",
+        "autoCompactWindow",
+        "auto_compact_window",
+        "autoCompactThreshold",
+        "auto_compact_threshold",
+        "autoCompactTokens",
+        "auto_compact_tokens",
+    ] {
+        if let Some(w) = obj.get(key).and_then(Value::as_u64).filter(|&w| w > 0) {
+            return Some(w);
+        }
+    }
+    None
+}
+
+/// 仅从 CLI 真实上报的 JSON 字段提取自动压缩阈值（`auto_compact_window`），绝不硬编码编造默认比例，
+/// 且严禁将通用 `context` / `contextUsage` 对象的泛型 `window` / `tokens` 误判为自动压缩阈值。
 pub(super) fn extract_auto_compact_window(v: &Value) -> Option<u64> {
     const DIRECT_KEYS: [&str; 6] = [
         "autoCompactWindow",
@@ -37,25 +58,25 @@ pub(super) fn extract_auto_compact_window(v: &Value) -> Option<u64> {
             return Some(w);
         }
     }
-    for container_key in [
-        "autoCompact",
-        "auto_compact",
-        "context",
-        "contextUsage",
-        "context_usage",
-    ] {
-        if let Some(obj) = v.get(container_key).and_then(Value::as_object) {
-            for key in [
-                "window",
-                "threshold",
-                "tokens",
-                "autoCompactWindow",
-                "auto_compact_window",
-                "autoCompactThreshold",
-                "auto_compact_threshold",
-            ] {
+    for dedicated_key in ["autoCompact", "auto_compact"] {
+        if let Some(obj) = v.get(dedicated_key).and_then(Value::as_object) {
+            if let Some(w) = extract_from_auto_compact_object(obj) {
+                return Some(w);
+            }
+        }
+    }
+    for context_key in ["context", "contextUsage", "context_usage"] {
+        if let Some(obj) = v.get(context_key).and_then(Value::as_object) {
+            for key in DIRECT_KEYS {
                 if let Some(w) = obj.get(key).and_then(Value::as_u64).filter(|&w| w > 0) {
                     return Some(w);
+                }
+            }
+            for dedicated_key in ["autoCompact", "auto_compact"] {
+                if let Some(sub) = obj.get(dedicated_key).and_then(Value::as_object) {
+                    if let Some(w) = extract_from_auto_compact_object(sub) {
+                        return Some(w);
+                    }
                 }
             }
         }
@@ -65,6 +86,13 @@ pub(super) fn extract_auto_compact_window(v: &Value) -> Option<u64> {
             for key in DIRECT_KEYS {
                 if let Some(w) = entry.get(key).and_then(Value::as_u64).filter(|&w| w > 0) {
                     return Some(w);
+                }
+            }
+            for dedicated_key in ["autoCompact", "auto_compact"] {
+                if let Some(sub) = entry.get(dedicated_key).and_then(Value::as_object) {
+                    if let Some(w) = extract_from_auto_compact_object(sub) {
+                        return Some(w);
+                    }
                 }
             }
         }
@@ -643,6 +671,9 @@ pub(super) async fn handle_stdout_json_line(
                     {
                         cur.saw_local_or_compact_output = true;
                         cur.saw_compaction_terminal = true;
+                        if let Some(ref err) = err_msg {
+                            cur.compaction_error = Some(err.clone());
+                        }
                     }
                     let comp_ev = if let Some(err) = err_msg {
                         CompactionStatusEvent {
@@ -653,6 +684,9 @@ pub(super) async fn handle_stdout_json_line(
                             post_tokens,
                         }
                     } else {
+                        // 压缩成功边界：清除压缩前缓存的旧上下文用量快照并推进世代，避免后续刷新继承过期 cache tokens
+                        core.clear_last_context_usage_snapshot();
+                        core.bump_context_epoch();
                         CompactionStatusEvent {
                             phase: CompactionPhase::Completed,
                             summary,
@@ -852,8 +886,18 @@ pub(super) async fn handle_stdout_json_line(
                 &mut streamed_thinking,
             );
 
-            // 捕获顶层人类 user 帧真实 `uuid` 作为原生文件检查点锚点
-            if ev_type == "user" && !saw_local_out {
+            // 捕获顶层人类 user 帧真实 `uuid` 作为原生文件检查点锚点（过滤空 turn_id 与 /compact 内部轮次）
+            let is_compact_turn = core
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|cur| cur.is_compact_turn);
+            if ev_type == "user"
+                && !saw_local_out
+                && !turn_id.trim().is_empty()
+                && !is_compact_turn
+            {
                 if let Some(cp_uuid) = extract_user_checkpoint_uuid(v, parent_tool_use_id) {
                     if core.record_checkpoint_once(&cp_uuid) {
                         core.hub.emit(AgentEvent::CheckpointRecorded(CheckpointRef {
@@ -1047,6 +1091,14 @@ pub(super) async fn handle_stdout_json_line(
                 return;
             }
 
+            // 判断本轮是否为 /compact 内部轮次（避免与 mod.rs::compact 双路重复刷新 get_context_usage）
+            let is_compact_turn = core
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|cur| cur.is_compact_turn);
+
             // 仅收口当前轮次（发射 TurnCompleted 并置 busy=false），保持子进程与 stdin 存活！
             core.finish_active_turn(
                 None,
@@ -1057,15 +1109,21 @@ pub(super) async fn handle_stdout_json_line(
             )
             .await;
 
-            // 若 result 未包含上下文分项明细且 CLI 支持 get_context_usage，则异步补充查询（绝不阻塞 stdout 读循环）
-            if needs_usage_breakdown
+            // 若非 compact 轮次、result 未包含上下文分项明细且 CLI 支持 get_context_usage，则按当前世代异步补充查询
+            if !is_compact_turn
+                && needs_usage_breakdown
                 && core.supports_get_context_usage.load(Ordering::SeqCst)
                 && core.alive.load(Ordering::SeqCst)
                 && !core.closing.load(Ordering::SeqCst)
             {
                 let refresh_core = Arc::clone(core);
+                let expected_epoch = core.current_context_epoch();
                 tokio::spawn(async move {
-                    super::native_ops::refresh_context_usage_if_supported(&refresh_core).await;
+                    super::native_ops::refresh_context_usage_if_supported(
+                        &refresh_core,
+                        expected_epoch,
+                    )
+                    .await;
                 });
             }
         }
@@ -1337,5 +1395,108 @@ mod tests {
         assert!(checkpoints[0].fingerprint.is_none());
         assert!(checkpoints[0].occurrence.is_none());
         assert!(checkpoints[0].includes_files);
+
+        // 3. 空 turn_id（无活跃轮次）不得误发 CheckpointRecorded
+        let idle_session = ClaudeWarmSession::new_for_unit_test("t-idle", "u-idle", None);
+        let mut idle_rx = idle_session.event_rx.lock().await.take().unwrap();
+        idle_session.finish_active_turn_completed_for_test(None).await;
+        let _ = drain_events(&mut idle_rx);
+        let idle_user = json!({
+            "type": "user",
+            "uuid": "uuid-idle-replay",
+            "message": { "role": "user", "content": [{ "type": "text", "text": "replay" }] }
+        });
+        handle_stdout_json_line(&idle_session.core, &idle_user, &idle_user.to_string()).await;
+        let idle_cps: Vec<_> = drain_events(&mut idle_rx)
+            .into_iter()
+            .filter(|e| matches!(e, AgentEvent::CheckpointRecorded(_)))
+            .collect();
+        assert!(idle_cps.is_empty(), "无活跃轮次（空 turn_id）不得发射 CheckpointRecorded");
+
+        // 4. /compact 内部轮次不得误发 CheckpointRecorded
+        let (cmp_tx, _cmp_rx) = oneshot::channel();
+        let cmp_session =
+            ClaudeWarmSession::new_for_unit_test("t-compact-cp", "u-compact-cp", Some(cmp_tx));
+        let mut cmp_rx = cmp_session.event_rx.lock().await.take().unwrap();
+        let cmp_user = json!({
+            "type": "user",
+            "uuid": "uuid-compact-internal",
+            "message": { "role": "user", "content": [{ "type": "text", "text": "/compact" }] }
+        });
+        handle_stdout_json_line(&cmp_session.core, &cmp_user, &cmp_user.to_string()).await;
+        let cmp_cps: Vec<_> = drain_events(&mut cmp_rx)
+            .into_iter()
+            .filter(|e| matches!(e, AgentEvent::CheckpointRecorded(_)))
+            .collect();
+        assert!(cmp_cps.is_empty(), "/compact 内部轮次不得发射 CheckpointRecorded");
+    }
+
+    #[test]
+    fn extract_auto_compact_window_ignores_generic_context_window_and_tokens() {
+        // 反例：通用 context / contextUsage / context_usage 中的泛型 window / tokens / threshold 不得误判为自动压缩阈值
+        assert_eq!(
+            extract_auto_compact_window(&json!({ "context": { "window": 200000, "tokens": 50000 } })),
+            None
+        );
+        assert_eq!(
+            extract_auto_compact_window(&json!({ "contextUsage": { "window": 200000, "threshold": 100000 } })),
+            None
+        );
+        assert_eq!(
+            extract_auto_compact_window(&json!({ "context_usage": { "window": 200000, "tokens": 40000 } })),
+            None
+        );
+
+        // 正例：仅专用 autoCompact / auto_compact 对象或显式 autoCompact* 键可命中
+        assert_eq!(
+            extract_auto_compact_window(&json!({ "autoCompact": { "window": 157000 } })),
+            Some(157_000)
+        );
+        assert_eq!(
+            extract_auto_compact_window(&json!({ "context": { "autoCompact": { "threshold": 155000 } } })),
+            Some(155_000)
+        );
+        assert_eq!(
+            extract_auto_compact_window(&json!({ "context": { "autoCompactThreshold": 156000 } })),
+            Some(156_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_boundary_error_propagates_failure_to_compact_waiter() {
+        let (done_tx, done_rx) = oneshot::channel();
+        let session = ClaudeWarmSession::new_for_unit_test("t-cmp-err", "u-cmp-err", Some(done_tx));
+        let mut rx = session.event_rx.lock().await.take().unwrap();
+
+        let err_boundary = json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "is_error": true,
+            "error": "compaction rejected by policy"
+        });
+        handle_stdout_json_line(&session.core, &err_boundary, &err_boundary.to_string()).await;
+
+        // 即使后续 result 帧未标 is_error，compact() 仍必须收到失败错误而非误报成功
+        let ok_result = json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "",
+            "user_message_uuids": ["u-cmp-err"]
+        });
+        handle_stdout_json_line(&session.core, &ok_result, &ok_result.to_string()).await;
+
+        let res = done_rx.await.unwrap();
+        assert!(
+            matches!(res, Err(ref msg) if msg.contains("compaction rejected by policy")),
+            "compact_boundary 错误必须传播给 compact() 调用方: {res:?}"
+        );
+        let evs = drain_events(&mut rx);
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            AgentEvent::CompactionStatus(st)
+                if st.phase == CompactionPhase::Failed
+                    && st.error.as_deref() == Some("compaction rejected by policy")
+        )));
     }
 }

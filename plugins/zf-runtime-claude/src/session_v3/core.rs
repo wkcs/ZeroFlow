@@ -59,6 +59,8 @@ pub(super) struct ActiveTurnState {
     pub(super) use_result_uuid_accounting: Option<bool>,
     pub(super) saw_local_or_compact_output: bool,
     pub(super) saw_compaction_terminal: bool,
+    pub(super) is_compact_turn: bool,
+    pub(super) compaction_error: Option<String>,
     pub(super) streamed_text_by_scope: HashMap<Option<String>, bool>,
     pub(super) streamed_thinking_by_scope: HashMap<Option<String>, bool>,
     /// 若本轮由 `compact()` 触发，完成后通过此 oneshot 唤醒调用方。
@@ -73,6 +75,7 @@ impl ActiveTurnState {
     ) -> Self {
         let mut outstanding_prompts = HashSet::new();
         outstanding_prompts.insert(prompt_uuid);
+        let is_compact_turn = compact_done_tx.is_some();
         Self {
             turn_id,
             interrupted: false,
@@ -82,6 +85,8 @@ impl ActiveTurnState {
             use_result_uuid_accounting: None,
             saw_local_or_compact_output: false,
             saw_compaction_terminal: false,
+            is_compact_turn,
+            compaction_error: None,
             streamed_text_by_scope: HashMap::new(),
             streamed_thinking_by_scope: HashMap::new(),
             compact_done_tx,
@@ -129,12 +134,16 @@ pub(super) struct ClaudeWarmCore {
     pub(super) hub: Arc<EventHub>,
     pub(super) alive: AtomicBool,
     pub(super) busy: AtomicBool,
+    pub(super) finishing_turn: AtomicBool,
     pub(super) rewinding: AtomicBool,
     pub(super) closing: AtomicBool,
     pub(super) bound_session_id: std::sync::Mutex<Option<String>>,
     pub(super) cli_version: std::sync::Mutex<Option<SemVer>>,
     pub(super) cached_auto_compact_window: std::sync::Mutex<Option<u64>>,
+    pub(super) last_context_window: AtomicU64,
     pub(super) last_context_usage: std::sync::Mutex<Option<ContextUsageSnapshot>>,
+    pub(super) context_epoch: AtomicU64,
+    pub(super) last_refresh_epoch: AtomicU64,
     pub(super) supports_get_context_usage: AtomicBool,
     pub(super) recorded_checkpoints: std::sync::Mutex<HashSet<String>>,
     pub(super) active_turn: std::sync::Mutex<Option<ActiveTurnState>>,
@@ -282,10 +291,36 @@ impl ClaudeWarmCore {
     }
 
     pub(super) fn set_last_context_usage_snapshot(&self, snap: ContextUsageSnapshot) {
+        if snap.context_window > 0 {
+            self.last_context_window
+                .store(snap.context_window, Ordering::SeqCst);
+        }
         *self
             .last_context_usage
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(snap);
+    }
+
+    /// 清除压缩/回退前已过期的上下文用量快照（保留模型窗口上限 `last_context_window`），避免继承旧 `cache_*_tokens`。
+    pub(super) fn clear_last_context_usage_snapshot(&self) {
+        *self
+            .last_context_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(super) fn last_context_window(&self) -> Option<u64> {
+        let w = self.last_context_window.load(Ordering::SeqCst);
+        (w > 0).then_some(w)
+    }
+
+    pub(super) fn current_context_epoch(&self) -> u64 {
+        self.context_epoch.load(Ordering::SeqCst)
+    }
+
+    /// 递增上下文用量世代号（新轮次、压缩或回退时调用，用于丢弃异步在途的过期 `get_context_usage` 响应）。
+    pub(super) fn bump_context_epoch(&self) -> u64 {
+        self.context_epoch.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// 去重登记已捕获的用户消息检查点 UUID；仅首次出现返回 `true`。
@@ -349,11 +384,44 @@ impl ClaudeWarmCore {
 
     /// 原子收口当前活跃轮次：撤回挂起交互、收口非 parked 孤儿子代理、`busy=false` 先于终态事件发射，
     /// 同时保持子进程与 stdin 存活以承接下一轮。
+    /// 在 `active_turn` 同一锁下置位/复位 `finishing_turn`，防止 `.await` 窗口内与 `RewindOpGuard` 发生 `busy` 覆写竞态。
     pub(super) async fn finish_active_turn(
         &self,
         expected_turn_id: Option<&str>,
         outcome: TurnOutcome,
     ) {
+        struct FinishingTurnGuard<'a> {
+            core: &'a ClaudeWarmCore,
+            released: bool,
+        }
+
+        impl<'a> FinishingTurnGuard<'a> {
+            fn release_now(mut self) {
+                self.release_inner();
+                self.released = true;
+            }
+
+            fn release_inner(&self) {
+                let guard = self
+                    .core
+                    .active_turn
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                self.core.finishing_turn.store(false, Ordering::SeqCst);
+                if guard.is_none() && !self.core.rewinding.load(Ordering::SeqCst) {
+                    self.core.busy.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+
+        impl Drop for FinishingTurnGuard<'_> {
+            fn drop(&mut self) {
+                if !self.released {
+                    self.release_inner();
+                }
+            }
+        }
+
         let taken = {
             let mut guard = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
             let matches = match (guard.as_ref(), expected_turn_id) {
@@ -362,6 +430,7 @@ impl ClaudeWarmCore {
                 (None, _) => false,
             };
             if matches {
+                self.finishing_turn.store(true, Ordering::SeqCst);
                 guard.take()
             } else {
                 None
@@ -369,6 +438,10 @@ impl ClaudeWarmCore {
         };
         let Some(mut turn) = taken else {
             return;
+        };
+        let finishing_guard = FinishingTurnGuard {
+            core: self,
+            released: false,
         };
 
         self.withdraw_pending_interactions(Some(&turn.turn_id)).await;
@@ -414,12 +487,13 @@ impl ClaudeWarmCore {
             self.hub.emit(ev);
         }
 
-        // 先置 busy=false 再发射终态事件，保证调用方收到 TurnCompleted 后立即 health_check 零竞态
-        self.busy.store(false, Ordering::SeqCst);
+        // 先在 active_turn 锁下原子复位 finishing_turn 并在无新轮次/无回退时置 busy=false，再发射终态事件
+        finishing_guard.release_now();
 
         if let Some(done_tx) = turn.compact_done_tx.take() {
+            let compact_err = error_msg.clone().or_else(|| turn.compaction_error.clone());
             if !turn.saw_compaction_terminal {
-                let comp_ev = match &error_msg {
+                let comp_ev = match &compact_err {
                     Some(e) => CompactionStatusEvent {
                         phase: CompactionPhase::Failed,
                         summary: None,
@@ -444,8 +518,8 @@ impl ClaudeWarmCore {
                 };
                 self.hub.emit(AgentEvent::CompactionStatus(comp_ev));
             }
-            let _ = match &error_msg {
-                Some(e) => done_tx.send(Err(e.clone())),
+            let _ = match compact_err {
+                Some(e) => done_tx.send(Err(e)),
                 None if interrupted => done_tx.send(Err("会话压缩已中断".into())),
                 None => done_tx.send(Ok(())),
             };
