@@ -2,7 +2,7 @@ schema = 1
 
 [plugin]
 name = "zf.runtime.grok-build"
-version = "0.7.0"
+version = "0.7.1"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 description = "提供 xAI Grok Build CLI ACP 适配能力（需本机安装 grok CLI）"
 

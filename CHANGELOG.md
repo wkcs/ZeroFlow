@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [0.7.1] - 2027-01-02
+
+### 优化
+- **对话时间线**：工具执行过程在执行期间自动展开，产出正文、切入原生子代理分段、回合结束或查看历史记录时自动折叠为单行摘要，点击可随时手动展开或收起并与原生子代理分组互不干扰。
+
 ## [0.7.0] - 2027-01-02
 
 ### 破坏性变更
@@ -151,7 +156,8 @@
 - **桌面端 Modern UI 与三平台打包体系**：提供沉静纸页架构、多主题与亮/暗双模式支持，以及 Windows / macOS / Linux 三平台一键打包与 GitHub Actions 自动发布流水线。
 - **统一版本号管理与发版闭环**：建立以根 `Cargo.toml` 为单一真相源的全仓版本同步/校验脚本 `scripts/version.mjs`、`CHANGELOG.md`、CI 版本一致性前置门禁与项目级发版 Skill（`version-release`）。
 
-[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/wkcs/ZeroFlow/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/wkcs/ZeroFlow/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/wkcs/ZeroFlow/compare/v0.5.8...v0.6.0
 [0.5.8]: https://github.com/wkcs/ZeroFlow/compare/v0.5.7...v0.5.8
