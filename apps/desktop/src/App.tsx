@@ -2042,6 +2042,23 @@ export function App() {
 
   const filterNeedle = sessionFilter.trim().toLowerCase();
 
+  const handleFlowForked = useCallback(
+    (forkedFlow: FlowRecord, forkedHostId: HostId) => {
+      commitFlowsByWsKey((prev) =>
+        upsertFlowInWsMap(prev, forkedHostId, forkedFlow.workspace_id, forkedFlow, sortFlowsByUpdatedDesc)
+      );
+      void refreshProjectFlows(forkedHostId, forkedFlow.workspace_id).catch(() => {});
+      if (forkedHostId === LOCAL_HOST_ID) void refreshFlowOverviews();
+      setActiveHostId(forkedHostId);
+      setActiveWsId(forkedFlow.workspace_id);
+      setActiveFlowId(forkedFlow.flow_id);
+      setCollapsedHosts((prev) => ({ ...prev, [forkedHostId]: false }));
+      setCollapsedProjects((prev) => ({ ...prev, [makeWsKey(forkedHostId, forkedFlow.workspace_id)]: false }));
+      setTab("flow");
+    },
+    [commitFlowsByWsKey, refreshFlowOverviews, refreshProjectFlows]
+  );
+
   const handleRefreshCurrentView = useCallback(() => {
     void (async () => {
       try {
@@ -2867,32 +2884,7 @@ export function App() {
                     void refreshFlowOverviews();
                   }
                 }}
-                onFlowForked={(forkedFlow, forkedHostId) => {
-                  void (async () => {
-                    commitFlowsByWsKey((prev) =>
-                      upsertFlowInWsMap(
-                        prev,
-                        forkedHostId,
-                        forkedFlow.workspace_id,
-                        forkedFlow,
-                        sortFlowsByUpdatedDesc
-                      )
-                    );
-                    void refreshProjectFlows(forkedHostId, forkedFlow.workspace_id).catch(() => {});
-                    if (forkedHostId === LOCAL_HOST_ID) {
-                      void refreshFlowOverviews();
-                    }
-                    setActiveHostId(forkedHostId);
-                    setActiveWsId(forkedFlow.workspace_id);
-                    setActiveFlowId(forkedFlow.flow_id);
-                    setCollapsedHosts((prev) => ({ ...prev, [forkedHostId]: false }));
-                    setCollapsedProjects((prev) => ({
-                      ...prev,
-                      [makeWsKey(forkedHostId, forkedFlow.workspace_id)]: false,
-                    }));
-                    setTab("flow");
-                  })();
-                }}
+                onFlowForked={handleFlowForked}
                 onOpenPlaybookInStudio={(playbookYaml, publishedEntryKey) => {
                   void (async () => {
                     if (publishedEntryKey) {
@@ -2944,6 +2936,7 @@ export function App() {
                     void refreshFlowOverviews();
                   }
                 }}
+                onFlowForked={handleFlowForked}
               />
             </div>
           )}

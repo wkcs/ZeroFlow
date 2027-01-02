@@ -6,6 +6,7 @@ import {
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
+  type RefObject,
 } from "react";
 import {
   ArrowLeftRight,
@@ -15,6 +16,7 @@ import {
   ChevronUp,
   Image as ImageIcon,
   Laptop,
+  MessageCircleQuestion,
   Pencil,
   Plus,
   RefreshCw,
@@ -33,6 +35,8 @@ import { formatShortcut, matchesShortcut } from "../../platform";
 import { useImeCompositionGuard } from "../../utils/ime";
 import {
   LOCAL_HOST_ID,
+  type CompactionStatusEvent,
+  type ContextUsageSnapshot,
   type HandoffStrategy,
   type HostId,
   type HostKind,
@@ -42,6 +46,7 @@ import {
   type RuntimeView,
   type SharedSkill,
   type SlashCommandDescriptor,
+  type StagedRewindState,
   type UpdateFlowRuntimeOptionsInput,
 } from "../../types";
 import { Card, ModelBrandIcon, Popover, RuntimeBrandIcon } from "../ui";
@@ -54,8 +59,11 @@ import { formatContextWindowLabel } from "../../utils/modelCatalogFold";
 import { findFirstCommandPlaceholderRange } from "../../utils/runtimeAuthView";
 import { AttachmentFileIcon, classifyAttachment } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
+import { ContextUsageControl } from "./ContextUsageControl";
 import { ModelOptionPopover } from "./ModelOptionPopover";
 import { PermissionModePicker } from "./PermissionModePicker";
+import { StagedRewindBanner } from "./RewindConfirmModal";
+import { resolveTimelineActionAvailability } from "./runtimeV3Capabilities";
 import {
   buildSlashMenuItems,
   detectSlashTrigger,
@@ -174,6 +182,24 @@ interface Props {
   onCommitRuntimeOptions?: (
     patch: Partial<UpdateFlowRuntimeOptionsInput>
   ) => Promise<void> | void;
+  /** Phase 3A：原生上下文占用、压缩与两阶段暂存回退控制 */
+  contextUsage?: ContextUsageSnapshot | null;
+  compactionStatus?: CompactionStatusEvent | null;
+  autoCompactionEnabled?: boolean | null;
+  compacting?: boolean;
+  togglingAutoCompaction?: boolean;
+  onCompactSession?: (instructions?: string | null) => Promise<void> | void;
+  onToggleAutoCompaction?: (enabled: boolean) => Promise<void> | void;
+  stagedRewind?: StagedRewindState | null;
+  stagedRewindBusy?: boolean;
+  onUnrevertStagedRewind?: () => Promise<void> | void;
+  onCommitStagedRewind?: () => Promise<void> | void;
+  /** Phase 3A：`/btw` 支线问答图标入口（主轮次运行期间同样可用） */
+  canAskSideQuestion?: boolean;
+  sideQuestionOpen?: boolean;
+  onOpenSideQuestion?: () => void;
+  /** 供支线浮层定位的输入栏外壳容器引用 */
+  composerAnchorRef?: RefObject<HTMLDivElement | null>;
   disabled?: boolean;
 }
 
@@ -385,6 +411,21 @@ export function ChatComposer({
   flowScope = "workflow",
   modelOptionPreferences = [],
   onCommitRuntimeOptions,
+  contextUsage,
+  compactionStatus,
+  autoCompactionEnabled,
+  compacting = false,
+  togglingAutoCompaction = false,
+  onCompactSession,
+  onToggleAutoCompaction,
+  stagedRewind,
+  stagedRewindBusy = false,
+  onUnrevertStagedRewind,
+  onCommitStagedRewind,
+  canAskSideQuestion,
+  sideQuestionOpen = false,
+  onOpenSideQuestion,
+  composerAnchorRef,
   disabled = false,
 }: Props) {
   const { t } = useI18n();
@@ -442,9 +483,24 @@ export function ChatComposer({
   const activeSupportedEfforts = activeModelObj?.supported_reasoning_efforts ?? [];
   const activePermissionModes = activeRuntime?.scan?.permission_modes ?? [];
   const activeDefaultPermissionMode = activeRuntime?.scan?.default_permission_mode ?? null;
-  const activeSupportsOrthogonalPlan = Boolean(
-    activeRuntime?.scan?.capabilities?.supports_orthogonal_plan
+  const activeCapabilities = activeRuntime?.scan?.capabilities ?? null;
+  const activeSupportsOrthogonalPlan = Boolean(activeCapabilities?.supports_orthogonal_plan);
+  const v3Availability = useMemo(
+    () => resolveTimelineActionAvailability(activeCapabilities, sessionSnap.hasNativeSession),
+    [activeCapabilities, sessionSnap.hasNativeSession]
   );
+  const effectiveContextUsage =
+    contextUsage !== undefined ? contextUsage : sessionSnap.contextUsage;
+  const effectiveCompactionStatus =
+    compactionStatus !== undefined ? compactionStatus : sessionSnap.compactionStatus;
+  const effectiveAutoCompaction =
+    autoCompactionEnabled !== undefined
+      ? autoCompactionEnabled
+      : sessionSnap.autoCompactionEnabled;
+  const effectiveStagedRewind =
+    stagedRewind !== undefined ? stagedRewind : sessionSnap.stagedRewind;
+  const effectiveCanAskSideQuestion =
+    canAskSideQuestion !== undefined ? canAskSideQuestion : v3Availability.canAskSideQuestion;
   const effectivePermissionMode =
     sessionSnap.permissionMode ?? permissionModeProp ?? activeDefaultPermissionMode ?? null;
   const effectiveInteractionMode: InteractionMode = flowId
@@ -1268,7 +1324,16 @@ export function ChatComposer({
   );
 
   return (
-    <div ref={composerRef} className="zf-tl-composer-shell" onKeyDown={handleComposerKeyDown}>
+    <div
+      ref={(node) => {
+        composerRef.current = node;
+        if (composerAnchorRef) {
+          composerAnchorRef.current = node;
+        }
+      }}
+      className="zf-tl-composer-shell"
+      onKeyDown={handleComposerKeyDown}
+    >
       {normalizedActiveNodes.length > 0 && (
         <div className="zf-tl-active-nodes-bar" role="region" aria-label="正在运行的节点">
           <span className="zf-tl-active-nodes-label">
@@ -1421,6 +1486,13 @@ export function ChatComposer({
           <span>{t("runtime.pendingRestartNotice")}</span>
         </div>
       )}
+
+      <StagedRewindBanner
+        stagedRewind={effectiveStagedRewind}
+        busy={stagedRewindBusy}
+        onUnrevert={onUnrevertStagedRewind}
+        onCommit={onCommitStagedRewind}
+      />
 
       <Card
         variant="elevated"
@@ -1922,6 +1994,36 @@ export function ChatComposer({
           </div>
 
           <div className="zf-composer-submit-group">
+            {effectiveCanAskSideQuestion && onOpenSideQuestion && (
+              <button
+                type="button"
+                className={`zf-btw-icon-trigger ${sideQuestionOpen ? "is-active" : ""}`.trim()}
+                title={t("runtimeV3.sideQuestion.title")}
+                aria-label={t("runtimeV3.sideQuestion.title")}
+                aria-pressed={sideQuestionOpen}
+                onClick={onOpenSideQuestion}
+              >
+                <MessageCircleQuestion size={14} strokeWidth={1.5} aria-hidden="true" />
+              </button>
+            )}
+
+            {flowId && (
+              <ContextUsageControl
+                visible={v3Availability.showContextRing}
+                contextUsage={effectiveContextUsage}
+                compactionStatus={effectiveCompactionStatus}
+                canCompact={v3Availability.canCompact}
+                canCompactWithInstructions={v3Availability.canCompactWithInstructions}
+                canToggleAutoCompaction={v3Availability.canToggleAutoCompaction}
+                autoCompactionEnabled={effectiveAutoCompaction}
+                compacting={compacting}
+                togglingAutoCompaction={togglingAutoCompaction}
+                disabled={disabled}
+                onCompact={onCompactSession}
+                onToggleAutoCompaction={onToggleAutoCompaction}
+              />
+            )}
+
             {isBusy && hasDraft && (
               <>
                 <button

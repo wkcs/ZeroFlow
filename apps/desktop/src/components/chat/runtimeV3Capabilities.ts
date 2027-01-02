@@ -1,0 +1,313 @@
+/**
+ * Phase 3A 运行时能力门控与上下文占用展示纯函数模块。
+ *
+ * 严格遵循「能力驱动、绝不伪造」原则：
+ * - `rewind === "none"`（或能力未知）时彻底关闭回退按钮与历史消息编辑重发入口；
+ * - `supports_fork === false` 时彻底关闭分叉入口；
+ * - `side_question === "none"` 或缺少原生会话时彻底关闭 `/btw` 支线问答；
+ * - `supports_context_usage === false` 时彻底隐藏上下文进度环。
+ */
+
+import type { RewindSupport, RuntimeCapability, SideQuestionMode } from "../../types";
+
+export type ContextRingLevel = "normal" | "warn" | "danger";
+
+export interface ContextRingLevelInfo {
+  level: ContextRingLevel;
+  /** 已用占总窗口比例（0..1，供 SVG 圆环描边计算） */
+  ratio: number;
+  /** 整数百分比（0..100） */
+  percent: number;
+  /** 紧凑百分比文案（如 `"42%"`） */
+  percentLabel: string;
+  /** 若底层上报真实自动压缩阈值且小于总窗口，返回其在总窗口中的比例（0..1） */
+  autoCompactRatio: number | null;
+}
+
+export interface ContextBreakdownEntry {
+  key: string;
+  label: string;
+  tokens: number;
+}
+
+export interface ForkTranscriptCheckOptions {
+  /** 是否为当前时间线最新一条持久化轮次（后端允许直接从会话末尾分叉，不依赖历史锚点） */
+  isLatestTurn?: boolean;
+  prevHumanId?: number | null;
+  nextTurnId?: number | null;
+}
+
+export interface TimelineActionAvailability {
+  rewindMode: RewindSupport;
+  canRewind: boolean;
+  canRevertFiles: boolean;
+  canStageRewind: boolean;
+  canEditHumanTurn: boolean;
+  canFork: boolean;
+  sideQuestionMode: SideQuestionMode;
+  canAskSideQuestion: boolean;
+  showContextRing: boolean;
+  canCompact: boolean;
+  canCompactWithInstructions: boolean;
+  canToggleAutoCompaction: boolean;
+  canViewTurnDiff: boolean;
+  /** 校验指定对话记录（及同轮回退备选记录）是否具备可执行的原生回滚锚点 */
+  canRewindTranscript: (transcriptId: number, fallbackTranscriptId?: number | null) => boolean;
+  /** 校验指定对话记录是否具备可执行的原生分叉条件 */
+  canForkTranscript: (transcriptId: number, options?: ForkTranscriptCheckOptions) => boolean;
+}
+
+function normalizeRewindMode(raw?: RewindSupport | null): RewindSupport {
+  if (raw === "history-and-files" || raw === "history-only") return raw;
+  return "none";
+}
+
+function normalizeSideQuestionMode(raw?: SideQuestionMode | null): SideQuestionMode {
+  if (raw === "native" || raw === "ephemeral-fork") return raw;
+  return "none";
+}
+
+/**
+ * 解析当前活跃运行时与会话状态下的时间线/输入栏原生动作可用性。
+ *
+ * - 当 `capabilities?.rewind === "none"` 或 `capabilities` 缺失时，强制 `canRewind = false` 且 `canEditHumanTurn = false`；
+ * - 当传入 `checkpointByTranscriptId` 时，额外按每轮原生检查点与 `hasNativeSession` 做逐条精确门控。
+ */
+export function resolveTimelineActionAvailability(
+  capabilities: Partial<RuntimeCapability> | null | undefined,
+  hasNativeSession: boolean,
+  checkpointByTranscriptId?: Record<string, string> | null
+): TimelineActionAvailability {
+  const rewindMode = normalizeRewindMode(capabilities?.rewind);
+  const canRewind = rewindMode !== "none";
+  const canRevertFiles = rewindMode === "history-and-files";
+  const canStageRewind =
+    rewindMode === "history-and-files" && Boolean(capabilities?.supports_staged_rewind);
+  // 历史消息编辑重发底层依赖原生回退，rewind=none 时同步彻底关闭
+  const canEditHumanTurn = canRewind;
+  const canFork = Boolean(capabilities?.supports_fork);
+  const sideQuestionMode = normalizeSideQuestionMode(capabilities?.side_question);
+  const canAskSideQuestion = Boolean(hasNativeSession) && sideQuestionMode !== "none";
+  const showContextRing = Boolean(capabilities?.supports_context_usage);
+  const canCompact = Boolean(capabilities?.supports_compact);
+  const canCompactWithInstructions =
+    canCompact && Boolean(capabilities?.supports_compact_instructions);
+  const canToggleAutoCompaction = Boolean(capabilities?.supports_auto_compaction_toggle);
+  const canViewTurnDiff = Boolean(capabilities?.supports_turn_diff);
+
+  const hasCheckpointMap =
+    checkpointByTranscriptId !== undefined && checkpointByTranscriptId !== null;
+  const hasCheckpointFor = (id: number | null | undefined): boolean => {
+    if (!hasCheckpointMap || id == null || id <= 0) return false;
+    const cp = checkpointByTranscriptId[String(id)];
+    return typeof cp === "string" && cp.trim().length > 0;
+  };
+
+  const canRewindTranscript = (
+    transcriptId: number,
+    fallbackTranscriptId?: number | null
+  ): boolean => {
+    if (!canRewind || transcriptId <= 0) return false;
+    if (!hasCheckpointMap) return true;
+    if (!hasNativeSession) return false;
+    return hasCheckpointFor(transcriptId) || hasCheckpointFor(fallbackTranscriptId);
+  };
+
+  const canForkTranscript = (
+    transcriptId: number,
+    options?: ForkTranscriptCheckOptions
+  ): boolean => {
+    if (!canFork || transcriptId <= 0) return false;
+    if (!hasCheckpointMap) return Boolean(hasNativeSession);
+    if (!hasNativeSession) return false;
+    if (options?.isLatestTurn) return true;
+    return (
+      hasCheckpointFor(transcriptId) ||
+      hasCheckpointFor(options?.prevHumanId) ||
+      hasCheckpointFor(options?.nextTurnId)
+    );
+  };
+
+  return {
+    rewindMode,
+    canRewind,
+    canRevertFiles,
+    canStageRewind,
+    canEditHumanTurn,
+    canFork,
+    sideQuestionMode,
+    canAskSideQuestion,
+    showContextRing,
+    canCompact,
+    canCompactWithInstructions,
+    canToggleAutoCompaction,
+    canViewTurnDiff,
+    canRewindTranscript,
+    canForkTranscript,
+  };
+}
+
+/**
+ * 计算上下文占用进度环状态等级与紧凑百分比：
+ * - `>= 95%`：`"danger"`（警示红）
+ * - 接近底层真实自动压缩线（`used >= autoCompactWindow * 0.9`）或 `>= 80%`：`"warn"`（暖琥珀）
+ * - 其余：`"normal"`（中性灰蓝）
+ */
+export function formatContextRingLevel(
+  usedTokens: number,
+  contextWindow: number,
+  autoCompactWindow?: number | null
+): ContextRingLevelInfo {
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
+    return {
+      level: "normal",
+      ratio: 0,
+      percent: 0,
+      percentLabel: "0%",
+      autoCompactRatio: null,
+    };
+  }
+
+  const safeUsed = Number.isFinite(usedTokens) && usedTokens > 0 ? usedTokens : 0;
+  const rawRatio = safeUsed / contextWindow;
+  const ratio = Math.max(0, Math.min(1, rawRatio));
+  const percent = Math.max(0, Math.min(100, Math.round(rawRatio * 100)));
+
+  const hasValidAutoCompact =
+    autoCompactWindow != null &&
+    Number.isFinite(autoCompactWindow) &&
+    autoCompactWindow > 0 &&
+    autoCompactWindow < contextWindow;
+  const autoCompactRatio = hasValidAutoCompact ? autoCompactWindow / contextWindow : null;
+
+  let level: ContextRingLevel = "normal";
+  if (rawRatio >= 0.95) {
+    level = "danger";
+  } else if (
+    (hasValidAutoCompact && safeUsed >= autoCompactWindow * 0.9) ||
+    rawRatio >= 0.8
+  ) {
+    level = "warn";
+  }
+
+  return {
+    level,
+    ratio,
+    percent,
+    percentLabel: `${percent}%`,
+    autoCompactRatio,
+  };
+}
+
+/** 将 Token 数量格式化为简洁紧凑文案（如 `850`、`12.4K`、`200K`、`1.05M`）。 */
+export function formatCompactTokenCount(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  const rounded = Math.round(tokens);
+  if (rounded >= 1_000_000) {
+    const m = rounded / 1_000_000;
+    const text = m >= 10 ? m.toFixed(1) : m.toFixed(2);
+    return `${text.replace(/\.?0+$/, "")}M`;
+  }
+  if (rounded >= 1_000) {
+    const k = rounded / 1_000;
+    const text = k >= 100 ? Math.round(k).toString() : k.toFixed(1);
+    return `${text.replace(/\.0$/, "")}K`;
+  }
+  return String(rounded);
+}
+
+const BREAKDOWN_LABELS: Record<string, string> = {
+  system: "System",
+  system_prompt: "System",
+  tools: "Tools",
+  tool_definitions: "Tools",
+  mcp: "MCP",
+  mcp_tools: "MCP",
+  messages: "Messages",
+  history: "History",
+  conversation: "Messages",
+  memory: "Memory",
+  files: "Files",
+  attachments: "Attachments",
+  reasoning: "Reasoning",
+  other: "Other",
+};
+
+function resolveBreakdownLabel(rawKey: string): string {
+  const norm = rawKey.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (BREAKDOWN_LABELS[norm]) return BREAKDOWN_LABELS[norm];
+  return rawKey.trim();
+}
+
+/**
+ * 安全解析后端透传的 `breakdown_json`（兼容扁平键值对象、嵌套 `usageByCategory` 与数组形态），
+ * 按 Token 降序返回非零条目；非法 JSON 返回空数组。
+ */
+export function parseContextBreakdown(breakdownJson?: string | null): ContextBreakdownEntry[] {
+  if (!breakdownJson || typeof breakdownJson !== "string") return [];
+  const trimmed = breakdownJson.trim();
+  if (!trimmed) return [];
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object") return [];
+
+  const entries: ContextBreakdownEntry[] = [];
+  const collectObject = (obj: Record<string, unknown>) => {
+    for (const [key, val] of Object.entries(obj)) {
+      if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+        entries.push({ key, label: resolveBreakdownLabel(key), tokens: Math.round(val) });
+      }
+    }
+  };
+
+  if (Array.isArray(parsed)) {
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const rawKey =
+        typeof rec.name === "string"
+          ? rec.name
+          : typeof rec.category === "string"
+            ? rec.category
+            : typeof rec.key === "string"
+              ? rec.key
+              : "";
+      const rawVal =
+        typeof rec.tokens === "number"
+          ? rec.tokens
+          : typeof rec.used === "number"
+            ? rec.used
+            : typeof rec.value === "number"
+              ? rec.value
+              : 0;
+      if (rawKey.trim() && Number.isFinite(rawVal) && rawVal > 0) {
+        entries.push({
+          key: rawKey.trim(),
+          label: resolveBreakdownLabel(rawKey),
+          tokens: Math.round(rawVal),
+        });
+      }
+    }
+  } else {
+    const rec = parsed as Record<string, unknown>;
+    const nested =
+      (rec.usageByCategory && typeof rec.usageByCategory === "object" && !Array.isArray(rec.usageByCategory)
+        ? (rec.usageByCategory as Record<string, unknown>)
+        : null) ??
+      (rec.categories && typeof rec.categories === "object" && !Array.isArray(rec.categories)
+        ? (rec.categories as Record<string, unknown>)
+        : null);
+    if (nested) {
+      collectObject(nested);
+    } else {
+      collectObject(rec);
+    }
+  }
+
+  return entries.sort((a, b) => b.tokens - a.tokens);
+}

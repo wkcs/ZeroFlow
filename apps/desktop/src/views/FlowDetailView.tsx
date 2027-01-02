@@ -44,8 +44,11 @@ import { InlineAgentDrawer } from "../components/config/InlineAgentDrawer";
 import { useRegisterQuoteToChatHandler } from "../components/context-menu";
 import { ChatComposer, type QuotedInsertionPayload } from "../components/chat/ChatComposer";
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
-import { MessagesTimeline, type UndoAssistantPayload } from "../components/chat/MessagesTimeline";
+import { MessagesTimeline } from "../components/chat/MessagesTimeline";
+import { RewindConfirmModal } from "../components/chat/RewindConfirmModal";
+import { SideQuestionPopover } from "../components/chat/SideQuestionPopover";
 import { SubagentDetailDrawer } from "../components/chat/SubagentDetailDrawer";
+import { useFlowRuntimeV3Actions } from "../components/chat/useFlowRuntimeV3Actions";
 import { useFlowSubagents } from "../components/chat/useFlowSubagents";
 import {
   deriveLastActiveRuntimeId,
@@ -260,6 +263,19 @@ export function FlowDetailView({
   const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
   const isTurnBusyForHook = Boolean(liveTurn) || Boolean(detail?.orchestrator_busy) || isSending;
   const openArtifactsForSlashRef = useRef<() => void>(() => {});
+  const composerAnchorRef = useRef<HTMLDivElement | null>(null);
+  const loadAllRef = useRef<() => Promise<void>>(async () => {});
+  const sendChatRef = useRef<(payload: { text: string; attachments: ChatAttachment[] }) => Promise<void>>(async () => {});
+  const interruptedByUserRef = useRef(false);
+  const v3Actions = useFlowRuntimeV3Actions({
+    hostId, hostApi, hostPhase, workspaceId, flowId, sessionKey,
+    runtimeConfigs, runtimeChoice, sessionSnap,
+    onReloadSession: () => loadAllRef.current(),
+    onRestoreDraft: setRestoredDraft,
+    onResendEdited: (payload) => sendChatRef.current(payload),
+    onBeforeRewind: () => { interruptedByUserRef.current = true; },
+    onFlowForked,
+  });
   const {
     modelOptionPreferences,
     mergedProviderCommands,
@@ -278,8 +294,12 @@ export function FlowDetailView({
     probedCommands: providerCommands,
     pluginCommands,
     isBusy: isTurnBusyForHook,
+    capabilities: v3Actions.activeCapabilities,
+    hasNativeSession: sessionSnap.hasNativeSession,
     onPluginCommandResult: setPluginCmdResult,
     onOpenArtifacts: () => openArtifactsForSlashRef.current(),
+    onCompactSession: v3Actions.handleCompactSession,
+    onOpenSideQuestion: v3Actions.openSideQuestion,
     onBeforeExecutePlugin: () => Boolean(detailRef.current),
   });
 
@@ -356,7 +376,6 @@ export function FlowDetailView({
   const activeSessionKeyRef = useRef<string>(sessionKey);
   const loadSeqRef = useRef<number>(0);
   const detailRef = useRef<FlowDetail | null>(null);
-  const interruptedByUserRef = useRef(false);
   const prevBusyRef = useRef(false);
   const stoppingRef = useRef(false);
 
@@ -850,6 +869,7 @@ export function FlowDetailView({
     try {
       const d = await hostApi.getFlowDetail(workspaceId, flowId);
       void subagents.refreshSubagents();
+      void v3Actions.refreshRuntimeV3State(false);
       if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
       const orch = await hostApi.listTranscripts(flowId, "orchestrator");
       if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
@@ -877,7 +897,8 @@ export function FlowDetailView({
         setLoadError(err instanceof Error ? err.message : String(err));
       }
     }
-  }, [hostApi, sessionKey, workspaceId, flowId, subagents.refreshSubagents]);
+  }, [hostApi, sessionKey, workspaceId, flowId, subagents.refreshSubagents, v3Actions.refreshRuntimeV3State]);
+  loadAllRef.current = loadAll;
 
   useEffect(() => {
     if (hostPhase === "connected") {
@@ -1287,120 +1308,7 @@ export function FlowDetailView({
     }
   };
 
-  const hydrateAttachmentsForResend = useCallback(
-    async (atts: ChatAttachment[]): Promise<ChatAttachment[]> => {
-      if (atts.length === 0) return [];
-      const out: ChatAttachment[] = [];
-      for (const att of atts) {
-        if (att.dataBase64) {
-          out.push(att);
-          continue;
-        }
-        if (att.relative_path) {
-          try {
-            const loaded = await hostApi.getChatAttachment(workspaceId, flowId, att.relative_path);
-            if (loaded.encoding === "base64") {
-              out.push({
-                ...att,
-                dataBase64: loaded.content,
-                thumbnail_data_url:
-                  att.thumbnail_data_url ??
-                  (loaded.mime.startsWith("image/")
-                    ? `data:${loaded.mime};base64,${loaded.content}`
-                    : undefined),
-              });
-              continue;
-            }
-            if (loaded.encoding === "utf8") {
-              const bytes = new TextEncoder().encode(loaded.content);
-              let bin = "";
-              for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-              out.push({
-                ...att,
-                dataBase64: btoa(bin),
-                textPreview: loaded.content,
-              });
-              continue;
-            }
-          } catch {
-            // fallback if original file missing
-          }
-        }
-        if (att.textPreview !== undefined) {
-          const bytes = new TextEncoder().encode(att.textPreview);
-          let bin = "";
-          for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-          out.push({ ...att, dataBase64: btoa(bin) });
-        }
-      }
-      return out;
-    },
-    [hostApi, workspaceId, flowId]
-  );
-
-  const handleEditHumanTurn = useCallback(
-    async (transcriptItemId: number, newText: string, attachments: ChatAttachment[]) => {
-      interruptedByUserRef.current = true;
-      try {
-        const hydrated = await hydrateAttachmentsForResend(attachments);
-        await hostApi.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId);
-        storeSetQueuedMessages(sessionKey, []);
-        await loadAll();
-        await handleSendChat({ text: newText, attachments: hydrated });
-      } catch (e) {
-        toast.err(String(e));
-      }
-    },
-    [hostApi, sessionKey, workspaceId, flowId, hydrateAttachmentsForResend, loadAll, handleSendChat]
-  );
-
-  const handleForkTurn = useCallback(
-    async (transcriptItemId: number) => {
-      try {
-        const forked = await hostApi.forkOrchestratorTurn(workspaceId, flowId, transcriptItemId);
-        toast.ok("已从该回复创建独立对话分支");
-        onFlowForked?.(forked, hostId);
-      } catch (e) {
-        toast.err(String(e));
-      }
-    },
-    [hostApi, hostId, workspaceId, flowId, onFlowForked]
-  );
-
-  const handleUndoAssistantTurn = useCallback(
-    async ({ assistantTurnId, nextTurnId, prevHumanTurn }: UndoAssistantPayload) => {
-      interruptedByUserRef.current = true;
-      try {
-        if (nextTurnId !== null) {
-          const deleted = await hostApi.revertOrchestratorTurn(workspaceId, flowId, nextTurnId);
-          storeSetQueuedMessages(sessionKey, []);
-          toast.ok(`已回退到此回复状态（移除后续 ${deleted} 条记录）`);
-          await loadAll();
-          return;
-        }
-        if (prevHumanTurn) {
-          const hydrated = await hydrateAttachmentsForResend(prevHumanTurn.attachments);
-          await hostApi.revertOrchestratorTurn(workspaceId, flowId, prevHumanTurn.id);
-          storeSetQueuedMessages(sessionKey, []);
-          setRestoredDraft({
-            id: Date.now(),
-            text: prevHumanTurn.content,
-            attachments: hydrated,
-          });
-          toast.ok("已撤回本轮对话，原消息已放回输入框");
-          await loadAll();
-          return;
-        }
-        await hostApi.revertOrchestratorTurn(workspaceId, flowId, assistantTurnId);
-        storeSetQueuedMessages(sessionKey, []);
-        toast.ok("已撤回该回复");
-        await loadAll();
-      } catch (e) {
-        toast.err(String(e));
-      }
-    },
-    [hostApi, sessionKey, workspaceId, flowId, hydrateAttachmentsForResend, loadAll]
-  );
+  sendChatRef.current = handleSendChat;
 
   const handleMessageLinkCopied = useCallback(() => {
     toast.ok("已复制消息链接");
@@ -1586,6 +1494,7 @@ export function FlowDetailView({
     try {
       await hostApi.clearOrchestratorSession(workspaceId, flowId);
       storeSetQueuedMessages(sessionKey, []);
+      await v3Actions.refreshRuntimeV3State(true);
       await loadAll();
       toast.ok("已开启新会话，后续消息将使用全新运行时上下文");
     } catch (e) {
@@ -1958,7 +1867,7 @@ export function FlowDetailView({
         </>
       ) : (
         <>
-          <MessagesTimeline items={displayedOrchMessages} liveTurn={liveTurn} hostId={hostId} workspaceId={workspaceId} flowId={flowId} runtimeConfigs={runtimeConfigs} nativeSubagentRuns={sessionSnap.nativeSubagentRuns} onInspectSubagent={subagents.setInspectedSubagentId} onStopSubagent={subagents.stopSubagent} onEditHumanTurn={handleEditHumanTurn} onForkTurn={handleForkTurn} onUndoAssistantTurn={handleUndoAssistantTurn} onMessageLinkCopied={handleMessageLinkCopied} />
+          <MessagesTimeline items={displayedOrchMessages} liveTurn={liveTurn} hostId={hostId} workspaceId={workspaceId} flowId={flowId} runtimeConfigs={runtimeConfigs} nativeSubagentRuns={sessionSnap.nativeSubagentRuns} onInspectSubagent={subagents.setInspectedSubagentId} onStopSubagent={subagents.stopSubagent} onEditHumanTurn={v3Actions.availability.canEditHumanTurn ? v3Actions.requestEditHumanTurn : undefined} onForkTurn={v3Actions.availability.canFork ? v3Actions.handleForkTurn : undefined} onUndoAssistantTurn={v3Actions.availability.canRewind ? v3Actions.requestUndoAssistantTurn : undefined} checkpointByTranscriptId={v3Actions.checkpointGateMap} hasNativeSession={sessionSnap.hasNativeSession} onMessageLinkCopied={handleMessageLinkCopied} />
 
           <InlineApprovalDock hostId={hostId} workspaceId={workspaceId} approvals={detail.approvals} onResolved={loadAll} onOpenApprovalCenter={onOpenApprovals} onInspectSubagent={subagents.setInspectedSubagentId} />
 
@@ -2002,6 +1911,14 @@ export function FlowDetailView({
             showHandoffPicker={willSwitchRuntime}
             handoffMode={handoffMode}
             onSelectHandoffMode={setHandoffMode}
+            contextUsage={sessionSnap.contextUsage} compactionStatus={sessionSnap.compactionStatus}
+            autoCompactionEnabled={sessionSnap.autoCompactionEnabled} compacting={v3Actions.compacting}
+            togglingAutoCompaction={v3Actions.togglingAutoCompaction} onCompactSession={v3Actions.handleCompactSession}
+            onToggleAutoCompaction={v3Actions.handleToggleAutoCompaction} stagedRewind={sessionSnap.stagedRewind}
+            stagedRewindBusy={v3Actions.stagedRewindBusy} onUnrevertStagedRewind={v3Actions.handleUnrevertStagedRewind}
+            onCommitStagedRewind={v3Actions.handleCommitStagedRewind} canAskSideQuestion={v3Actions.availability.canAskSideQuestion}
+            sideQuestionOpen={v3Actions.sideQuestionOpen} onOpenSideQuestion={() => v3Actions.openSideQuestion()}
+            composerAnchorRef={composerAnchorRef}
           />
         </>
       )}
@@ -2926,6 +2843,9 @@ export function FlowDetailView({
           />
         </div>
       </Modal>
+
+      <RewindConfirmModal open={v3Actions.rewindModalOpen} rewindMode={v3Actions.availability.rewindMode} submitting={v3Actions.rewinding} onConfirm={v3Actions.confirmRewind} onClose={v3Actions.closeRewindModal} />
+      <SideQuestionPopover open={v3Actions.sideQuestionOpen} sideQuestionMode={v3Actions.availability.sideQuestionMode} flowId={flowId} initialPrompt={v3Actions.sideQuestionInitial} anchorRef={composerAnchorRef} onAsk={v3Actions.submitSideQuestion} onClose={v3Actions.closeSideQuestion} />
 
       {/* 插件斜杠命令多行输出展示 Modal */}
       <Modal

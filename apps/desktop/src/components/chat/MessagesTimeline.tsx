@@ -316,6 +316,10 @@ interface Props {
   ) => Promise<void> | void;
   onForkTurn?: (transcriptItemId: number) => Promise<void> | void;
   onUndoAssistantTurn?: (payload: UndoAssistantPayload) => Promise<void> | void;
+  /** Phase 3A：原生检查点映射（传入后对每轮回退/编辑/分叉做逐条锚点门控） */
+  checkpointByTranscriptId?: Record<string, string> | null;
+  /** Phase 3A：当前会话是否已建立原生厂商会话 */
+  hasNativeSession?: boolean;
   onMessageLinkCopied?: (link: string) => void;
 }
 
@@ -712,7 +716,7 @@ function HumanMessageCard({
                 aria-label="编辑并重新发送"
                 onClick={handleStartEdit}
               >
-                <Pencil size={13} />
+                <Pencil size={13} strokeWidth={1.5} />
               </button>
             )}
             <button
@@ -1232,7 +1236,11 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
               disabled={forking}
               onClick={() => void handleFork()}
             >
-              {forking ? <Loader2 size={13} className="zf-spin-icon" /> : <GitFork size={13} />}
+              {forking ? (
+                <Loader2 size={13} strokeWidth={1.5} className="zf-spin-icon" />
+              ) : (
+                <GitFork size={13} strokeWidth={1.5} />
+              )}
             </button>
           )}
           {!readOnly && turn.id > 0 && onUndo && (
@@ -1248,7 +1256,11 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
               disabled={undoing}
               onClick={() => void handleUndo()}
             >
-              {undoing ? <Loader2 size={13} className="zf-spin-icon" /> : <Undo2 size={13} />}
+              {undoing ? (
+                <Loader2 size={13} strokeWidth={1.5} className="zf-spin-icon" />
+              ) : (
+                <Undo2 size={13} strokeWidth={1.5} />
+              )}
             </button>
           )}
           <MessageTimestamp iso={turn.created_at} align="left" />
@@ -1276,6 +1288,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   onEditHumanTurn,
   onForkTurn,
   onUndoAssistantTurn,
+  checkpointByTranscriptId,
+  hasNativeSession,
   onMessageLinkCopied,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -1644,7 +1658,15 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                 />
               );
             }
+            const useCheckpointGate =
+              checkpointByTranscriptId !== undefined && checkpointByTranscriptId !== null;
+            const hasCheckpointFor = (id?: number | null): boolean =>
+              Boolean(useCheckpointGate && id != null && id > 0 && checkpointByTranscriptId[String(id)]);
+
             if (t.role === "human") {
+              const allowEdit =
+                Boolean(onEditHumanTurn) &&
+                (!useCheckpointGate || (hasNativeSession !== false && hasCheckpointFor(t.id)));
               return (
                 <HumanMessageCard
                   key={t.key}
@@ -1654,7 +1676,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                   workspaceId={workspaceId}
                   flowId={flowId}
                   highlighted={highlightedId === t.id}
-                  onEdit={onEditHumanTurn}
+                  onEdit={allowEdit ? onEditHumanTurn : undefined}
                   onCopyLink={handleCopyMessageLink}
                   onPreviewAttachment={setPreviewAtt}
                 />
@@ -1681,6 +1703,25 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                 break;
               }
             }
+            const rewindTargetId = nextPersisted
+              ? nextPersisted.id
+              : prevHuman
+                ? prevHuman.id
+                : t.id;
+            const allowUndo =
+              Boolean(onUndoAssistantTurn) &&
+              (!useCheckpointGate ||
+                (hasNativeSession !== false &&
+                  (hasCheckpointFor(rewindTargetId) ||
+                    (rewindTargetId === t.id && hasCheckpointFor(prevHuman?.id)))));
+            const allowFork =
+              Boolean(onForkTurn) &&
+              (!useCheckpointGate ||
+                (hasNativeSession !== false &&
+                  (!nextPersisted ||
+                    hasCheckpointFor(t.id) ||
+                    hasCheckpointFor(prevHuman?.id) ||
+                    hasCheckpointFor(nextPersisted.id))));
             return (
               <AssistantMessageCard
                 key={t.key}
@@ -1693,8 +1734,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                 nativeSubagentRuns={nativeSubagentRuns}
                 onInspectSubagent={onInspectSubagent}
                 onStopSubagent={onStopSubagent}
-                onFork={onForkTurn}
-                onUndo={onUndoAssistantTurn}
+                onFork={allowFork ? onForkTurn : undefined}
+                onUndo={allowUndo ? onUndoAssistantTurn : undefined}
               />
             );
           })}
