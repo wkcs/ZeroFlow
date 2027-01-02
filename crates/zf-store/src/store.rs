@@ -23,6 +23,7 @@ use zf_contracts::model::{
 use crate::render::{
     render_ledger_md, render_readme, render_resume_with_context, render_state_json,
 };
+use crate::runtime_v3_store::{StagedRewindState, StoredContextUsage};
 use crate::schema::INIT_SQL;
 
 #[derive(Debug, Error)]
@@ -447,7 +448,7 @@ pub struct NewTranscriptItem<'a> {
 }
 
 /// 单个运行时在同一会话作用域内绑定的厂商原生会话句柄。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeHandleEntry {
     pub vendor_session_id: String,
     pub synced_transcript_id: i64,
@@ -462,6 +463,21 @@ pub struct RuntimeHandleEntry {
     /// 作用域对应的 Agent 角色 ID，防角色人格变更后误走 Delta Resume。
     #[serde(default)]
     pub agent_id: Option<String>,
+    /// 最近一次原生上下文占用快照。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<StoredContextUsage>,
+    /// 原生自动压缩开关状态。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compaction_enabled: Option<bool>,
+    /// 原生运行中插话队列投放策略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_steering_mode: Option<String>,
+    /// 原生续发队列投放策略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_followup_mode: Option<String>,
+    /// 两阶段原生回滚暂存态。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_rewind: Option<StagedRewindState>,
 }
 
 /// 触发跨运行时上下文交接的原因。
@@ -754,6 +770,10 @@ impl Store {
         )?;
         tx.execute(
             "DELETE FROM rsi_proposals WHERE workspace_id = ?1 OR flow_id IN (SELECT flow_id FROM flows WHERE workspace_id = ?1)",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM turn_diffs WHERE flow_id IN (SELECT flow_id FROM flows WHERE workspace_id = ?1)",
             params![id],
         )?;
         let affected = tx.execute("DELETE FROM workspaces WHERE id = ?1", params![id])?;
@@ -1859,11 +1879,14 @@ impl Store {
     }
 
     pub fn delete_flow(&self, flow_id: &str) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap();
-        let affected = conn.execute("DELETE FROM flows WHERE flow_id = ?1", params![flow_id])?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM turn_diffs WHERE flow_id = ?1", params![flow_id])?;
+        let affected = tx.execute("DELETE FROM flows WHERE flow_id = ?1", params![flow_id])?;
         if affected == 0 {
             return Err(StoreError::NotFound(format!("flow {flow_id}")));
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2676,17 +2699,23 @@ impl Store {
         Ok(())
     }
 
-    /// 删除指定 Flow 与作用域下的跨运行时会话绑定记录。
+    /// 删除指定 Flow 与作用域下的跨运行时会话绑定记录，并联动清理对应作用域的 `turn_diffs`。
     pub fn delete_session_runtime_binding(
         &self,
         flow_id: &str,
         scope_key: &str,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
             "DELETE FROM session_runtime_bindings WHERE flow_id = ?1 AND scope_key = ?2",
             params![flow_id, scope_key],
         )?;
+        tx.execute(
+            "DELETE FROM turn_diffs WHERE flow_id = ?1 AND scope_key = ?2",
+            params![flow_id, scope_key],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2741,6 +2770,7 @@ impl Store {
         });
         rec.updated_at = now;
         self.upsert_session_runtime_binding(&rec)?;
+        self.delete_turn_diffs_for_scope(flow_id, scope_key)?;
         Ok(rec)
     }
 
@@ -2768,6 +2798,7 @@ impl Store {
         rec.pending_handoff = None;
         rec.updated_at = now;
         self.upsert_session_runtime_binding(&rec)?;
+        self.delete_turn_diffs_for_scope(flow_id, scope_key)?;
         Ok(rec)
     }
 
@@ -5101,26 +5132,11 @@ fn ensure_flow_columns(conn: &Connection) -> Result<(), StoreError> {
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<Result<Vec<_>, _>>()?;
     let migrations = [
-        (
-            "session_title",
-            "ALTER TABLE flows ADD COLUMN session_title TEXT",
-        ),
-        (
-            "worktree_path",
-            "ALTER TABLE flows ADD COLUMN worktree_path TEXT",
-        ),
-        (
-            "worktree_branch",
-            "ALTER TABLE flows ADD COLUMN worktree_branch TEXT",
-        ),
-        (
-            "worktree_base",
-            "ALTER TABLE flows ADD COLUMN worktree_base TEXT",
-        ),
-        (
-            "worktree_state",
-            "ALTER TABLE flows ADD COLUMN worktree_state TEXT",
-        ),
+        ("session_title", "ALTER TABLE flows ADD COLUMN session_title TEXT"),
+        ("worktree_path", "ALTER TABLE flows ADD COLUMN worktree_path TEXT"),
+        ("worktree_branch", "ALTER TABLE flows ADD COLUMN worktree_branch TEXT"),
+        ("worktree_base", "ALTER TABLE flows ADD COLUMN worktree_base TEXT"),
+        ("worktree_state", "ALTER TABLE flows ADD COLUMN worktree_state TEXT"),
     ];
     for (col_name, sql) in migrations {
         if !cols.iter().any(|c| c == col_name) {
@@ -5258,34 +5274,13 @@ fn ensure_workspace_columns(conn: &Connection) -> Result<(), StoreError> {
         .collect::<Result<Vec<_>, _>>()?;
     let migrations = [
         ("default_model", "ALTER TABLE workspaces ADD COLUMN default_model TEXT"),
-        (
-            "default_reasoning_effort",
-            "ALTER TABLE workspaces ADD COLUMN default_reasoning_effort TEXT",
-        ),
-        (
-            "skills_json",
-            "ALTER TABLE workspaces ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'",
-        ),
-        (
-            "mcps_json",
-            "ALTER TABLE workspaces ADD COLUMN mcps_json TEXT NOT NULL DEFAULT '[\"zeroflow-ui\"]'",
-        ),
-        (
-            "hooks_json",
-            "ALTER TABLE workspaces ADD COLUMN hooks_json TEXT NOT NULL DEFAULT '[]'",
-        ),
-        (
-            "cli_tools_json",
-            "ALTER TABLE workspaces ADD COLUMN cli_tools_json TEXT NOT NULL DEFAULT '[\"zf\"]'",
-        ),
-        (
-            "env_json",
-            "ALTER TABLE workspaces ADD COLUMN env_json TEXT NOT NULL DEFAULT '{}'",
-        ),
-        (
-            "worktree_config_json",
-            "ALTER TABLE workspaces ADD COLUMN worktree_config_json TEXT NOT NULL DEFAULT '{}'",
-        ),
+        ("default_reasoning_effort", "ALTER TABLE workspaces ADD COLUMN default_reasoning_effort TEXT"),
+        ("skills_json", "ALTER TABLE workspaces ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'"),
+        ("mcps_json", "ALTER TABLE workspaces ADD COLUMN mcps_json TEXT NOT NULL DEFAULT '[\"zeroflow-ui\"]'"),
+        ("hooks_json", "ALTER TABLE workspaces ADD COLUMN hooks_json TEXT NOT NULL DEFAULT '[]'"),
+        ("cli_tools_json", "ALTER TABLE workspaces ADD COLUMN cli_tools_json TEXT NOT NULL DEFAULT '[\"zf\"]'"),
+        ("env_json", "ALTER TABLE workspaces ADD COLUMN env_json TEXT NOT NULL DEFAULT '{}'"),
+        ("worktree_config_json", "ALTER TABLE workspaces ADD COLUMN worktree_config_json TEXT NOT NULL DEFAULT '{}'"),
     ];
     for (col_name, sql) in migrations {
         if !cols.iter().any(|c| c == col_name) {
