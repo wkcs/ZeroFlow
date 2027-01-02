@@ -13,12 +13,12 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use zf_contracts::model_catalog::SYNTHETIC_OPTION_PREFIX;
 use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, ContextUsageSnapshot, EnvPair, ForkRequest, ForkResult,
-    InteractionMode, OptionPatch, OptionUpdateOutcome, OptionValue, PermissionReply,
-    QueueDeliveryMode, RewindRequest, RewindResult, SessionHealth, SessionOpenSpec,
-    SideQuestionRequest, SideQuestionResult, TextChunkEvent, TokenUsage, ToolFinishedEvent,
-    ToolPolicySpec, ToolStartedEvent, TurnDiffEvent, TurnRequest, TurnTerminalEvent,
-    UserInputRequestEvent,
+    AgentEvent, AttachmentItem, CompactionPhase, CompactionStatusEvent, ContextUsageSnapshot,
+    EnvPair, ForkRequest, ForkResult, InteractionMode, OptionPatch, OptionUpdateOutcome,
+    OptionValue, PermissionReply, QueueDeliveryMode, RewindRequest, RewindResult, SessionHealth,
+    SessionOpenSpec, SideQuestionRequest, SideQuestionResult, TextChunkEvent, TokenUsage,
+    ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent, TurnDiffEvent, TurnRequest,
+    TurnTerminalEvent, UserInputRequestEvent,
 };
 use zf_runtime_kit::acp_v3::{pump_event_receiver_to_typed_sender, EventHub};
 use zf_runtime_kit::proc::process_group_has_descendants;
@@ -43,20 +43,23 @@ use crate::{
     scan_codex_local_prompts, CodexHandoffInjectFile, CodexSlashAction,
 };
 
-struct ActiveTurnState {
-    turn_id: String,
-    codex_turn_id: Option<String>,
-    interrupted: bool,
-    force_killed: bool,
-    streamed_agent_text: bool,
-    last_error: Option<String>,
-    compact_done_tx: Option<oneshot::Sender<Result<(), String>>>,
+pub(crate) struct ActiveTurnState {
+    pub(crate) turn_id: String,
+    pub(crate) codex_turn_id: Option<String>,
+    pub(crate) interrupted: bool,
+    pub(crate) force_killed: bool,
+    pub(crate) streamed_agent_text: bool,
+    pub(crate) last_error: Option<String>,
+    pub(crate) is_compact_turn: bool,
+    pub(crate) saw_compaction_terminal: bool,
+    pub(crate) compact_done_tx: Option<oneshot::Sender<Result<(), String>>>,
 }
 
 impl ActiveTurnState {
     fn new(
         turn_id: String,
         compact_done_tx: Option<oneshot::Sender<Result<(), String>>>,
+        is_compact_turn: bool,
     ) -> Self {
         Self {
             turn_id,
@@ -65,6 +68,8 @@ impl ActiveTurnState {
             force_killed: false,
             streamed_agent_text: false,
             last_error: None,
+            is_compact_turn,
+            saw_compaction_terminal: false,
             compact_done_tx,
         }
     }
@@ -81,7 +86,7 @@ struct PendingUserInputEntry {
 }
 
 #[derive(Debug, Clone)]
-enum TurnOutcome {
+pub(crate) enum TurnOutcome {
     Completed {
         summary: Option<String>,
         interrupted: bool,
@@ -154,22 +159,27 @@ impl RetiredTurnIds {
     }
 }
 
-struct CodexWarmCore {
-    cwd: String,
+pub(crate) struct CodexWarmCore {
+    pub(crate) cwd: String,
     tool_policy: ToolPolicySpec,
-    primary_thread_id: String,
-    lease: SharedServerLease,
-    hub: Arc<EventHub>,
-    alive: AtomicBool,
-    busy: AtomicBool,
-    closing: AtomicBool,
+    pub(crate) primary_thread_id: String,
+    pub(crate) lease: SharedServerLease,
+    pub(crate) hub: Arc<EventHub>,
+    pub(crate) alive: AtomicBool,
+    pub(crate) busy: AtomicBool,
+    pub(crate) finishing_turn: AtomicBool,
+    pub(crate) rewinding: AtomicBool,
+    pub(crate) closing: AtomicBool,
     next_turn_seq: AtomicU64,
     next_perm_seq: AtomicU64,
     next_input_seq: AtomicU64,
     options: Mutex<SessionOptionsState>,
     handoff_inject: Mutex<Option<CodexHandoffInjectFile>>,
-    active_turn: std::sync::Mutex<Option<ActiveTurnState>>,
+    pub(crate) active_turn: std::sync::Mutex<Option<ActiveTurnState>>,
     retired_codex_turn_ids: std::sync::Mutex<RetiredTurnIds>,
+    latest_turn_diff: std::sync::Mutex<Option<TurnDiffEvent>>,
+    recorded_checkpoints: std::sync::Mutex<HashSet<String>>,
+    pub(crate) pending_revert: std::sync::Mutex<Option<oneshot::Sender<Result<Value, String>>>>,
     pending_permissions: Mutex<HashMap<String, PendingPermissionEntry>>,
     pending_user_inputs: Mutex<HashMap<String, PendingUserInputEntry>>,
     pending_permission_count: AtomicU32,
@@ -177,12 +187,85 @@ struct CodexWarmCore {
     close_gate: Mutex<()>,
 }
 
+/// 轮次收尾期守卫：确保 `finish_active_turn` 异步清理期间阻断新轮次/回退交错，并在退出或取消时原子复位 `finishing_turn` 与 `busy`。
+struct CodexFinishingTurnGuard<'a> {
+    core: &'a CodexWarmCore,
+    released: bool,
+}
+
+impl<'a> CodexFinishingTurnGuard<'a> {
+    fn release_now(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let active = self
+            .core
+            .active_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.core.finishing_turn.store(false, Ordering::SeqCst);
+        if active.is_none() && !self.core.rewinding.load(Ordering::SeqCst) {
+            self.core.busy.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for CodexFinishingTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
 impl CodexWarmCore {
-    fn retire_codex_turn_id(&self, ctid: &str) {
+    pub(crate) fn retire_codex_turn_id(&self, ctid: &str) {
         self.retired_codex_turn_ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(ctid);
+    }
+
+    pub(crate) fn set_latest_turn_diff(&self, diff: Option<TurnDiffEvent>) {
+        *self
+            .latest_turn_diff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = diff;
+    }
+
+    pub(crate) fn latest_turn_diff(&self) -> Option<TurnDiffEvent> {
+        self.latest_turn_diff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn record_checkpoint_once(&self, checkpoint_id: &str) -> bool {
+        let trimmed = checkpoint_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.recorded_checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(trimmed.to_string())
+    }
+
+    pub(crate) fn clear_recorded_checkpoints(&self) {
+        self.recorded_checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn fail_pending_revert(&self, reason: &str) {
+        let waiter = self
+            .pending_revert
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(tx) = waiter {
+            let _ = tx.send(Err(reason.to_string()));
+        }
     }
 
     fn is_codex_turn_retired(&self, ctid: &str) -> bool {
@@ -248,8 +331,12 @@ impl CodexWarmCore {
         }
     }
 
-    /// 原子收口当前活跃轮次：撤回挂起审批、收口非 parked 孤儿子代理、先置 `busy=false` 再发射终态事件。
-    async fn finish_active_turn(&self, expected_turn_id: Option<&str>, outcome: TurnOutcome) {
+    /// 原子收口当前活跃轮次：撤回挂起审批、收口非 parked 孤儿子代理、先复位 `finishing_turn`/`busy` 再发射终态事件。
+    pub(crate) async fn finish_active_turn(
+        &self,
+        expected_turn_id: Option<&str>,
+        outcome: TurnOutcome,
+    ) {
         let taken = {
             let mut guard = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
             let matches = match (guard.as_ref(), expected_turn_id) {
@@ -258,6 +345,7 @@ impl CodexWarmCore {
                 (None, _) => false,
             };
             if matches {
+                self.finishing_turn.store(true, Ordering::SeqCst);
                 guard.take()
             } else {
                 None
@@ -265,6 +353,10 @@ impl CodexWarmCore {
         };
         let Some(mut turn) = taken else {
             return;
+        };
+        let mut finishing_guard = CodexFinishingTurnGuard {
+            core: self,
+            released: false,
         };
 
         if let Some(ctid) = turn.codex_turn_id.as_deref() {
@@ -304,8 +396,35 @@ impl CodexWarmCore {
             self.hub.emit(ev);
         }
 
-        // 先置 busy=false 再发终态，保证调用方收到 TurnCompleted 后立即调用 health_check 零竞态
-        self.busy.store(false, Ordering::SeqCst);
+        // 先在 active_turn 锁下原子复位 finishing_turn 并收敛 busy，保证调用方收到终态后 health_check 零竞态
+        finishing_guard.release_now();
+
+        if turn.is_compact_turn && !turn.saw_compaction_terminal {
+            let comp_ev = match &error_msg {
+                Some(e) => CompactionStatusEvent {
+                    phase: CompactionPhase::Failed,
+                    summary: None,
+                    error: Some(e.clone()),
+                    pre_tokens: None,
+                    post_tokens: None,
+                },
+                None if interrupted => CompactionStatusEvent {
+                    phase: CompactionPhase::Failed,
+                    summary: None,
+                    error: Some("Codex 上下文压缩已中断".into()),
+                    pre_tokens: None,
+                    post_tokens: None,
+                },
+                None => CompactionStatusEvent {
+                    phase: CompactionPhase::Completed,
+                    summary: summary.clone(),
+                    error: None,
+                    pre_tokens: None,
+                    post_tokens: None,
+                },
+            };
+            self.hub.emit(AgentEvent::CompactionStatus(comp_ev));
+        }
 
         if let Some(done_tx) = turn.compact_done_tx.take() {
             let _ = match &error_msg {
@@ -358,6 +477,7 @@ impl CodexWarmCore {
                 .await;
         }
 
+        self.fail_pending_revert("Codex 热会话已关闭，回退已中断");
         self.finish_active_turn(
             None,
             TurnOutcome::Completed {
@@ -440,6 +560,7 @@ async fn run_session_frame_loop(
             }
             RoutedServerFrame::ServerClosed { reason } => {
                 core.alive.store(false, Ordering::SeqCst);
+                core.fail_pending_revert(&reason);
                 core.finish_active_turn(
                     None,
                     TurnOutcome::Failed {
@@ -517,6 +638,8 @@ async fn handle_server_notification(core: &Arc<CodexWarmCore>, method: &str, par
                 .pointer("/turn/id")
                 .or_else(|| params.get("turnId"))
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
                 if is_child {
                     core.subagent_tracker
@@ -533,7 +656,23 @@ async fn handle_server_notification(core: &Arc<CodexWarmCore>, method: &str, par
                     {
                         cur.codex_turn_id = Some(ctid.to_string());
                     }
+                    crate::native_ops::handle_turn_started_checkpoint(core, ctid, &primary_turn_id);
                 }
+            }
+        }
+        "turn/diff/updated" => {
+            if !is_child {
+                crate::native_ops::handle_turn_diff_updated(core, params, &primary_turn_id);
+            }
+        }
+        "thread/compacted" => {
+            if !is_child {
+                crate::native_ops::handle_thread_compacted(core, params, frame_codex_turn_id).await;
+            }
+        }
+        "thread/reverted" => {
+            if !is_child {
+                crate::native_ops::handle_thread_reverted(core, params);
             }
         }
         "item/agentMessage/delta" => {
@@ -604,6 +743,24 @@ async fn handle_server_notification(core: &Arc<CodexWarmCore>, method: &str, par
                 .unwrap_or("item")
                 .to_string();
             let spec_opt = if kind == "contextCompaction" {
+                if !is_child {
+                    let is_manual_compact = core
+                        .active_turn
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_some_and(|cur| cur.is_compact_turn);
+                    if !is_manual_compact {
+                        core.hub
+                            .emit(AgentEvent::CompactionStatus(CompactionStatusEvent {
+                                phase: CompactionPhase::Started,
+                                summary: None,
+                                error: None,
+                                pre_tokens: None,
+                                post_tokens: None,
+                            }));
+                    }
+                }
                 Some("context_compaction:正在压缩 Codex 会话上下文...".to_string())
             } else if is_codex_file_change_kind(kind) {
                 Some(
@@ -1182,6 +1339,8 @@ impl CodexWarmSession {
             hub,
             alive: AtomicBool::new(true),
             busy: AtomicBool::new(false),
+            finishing_turn: AtomicBool::new(false),
+            rewinding: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             next_turn_seq: AtomicU64::new(1),
             next_perm_seq: AtomicU64::new(1),
@@ -1196,6 +1355,9 @@ impl CodexWarmSession {
             handoff_inject: Mutex::new(handoff_inject),
             active_turn: std::sync::Mutex::new(None),
             retired_codex_turn_ids: std::sync::Mutex::new(RetiredTurnIds::new()),
+            latest_turn_diff: std::sync::Mutex::new(None),
+            recorded_checkpoints: std::sync::Mutex::new(HashSet::new()),
+            pending_revert: std::sync::Mutex::new(None),
             pending_permissions: Mutex::new(HashMap::new()),
             pending_user_inputs: Mutex::new(HashMap::new()),
             pending_permission_count: AtomicU32::new(0),
@@ -1247,6 +1409,13 @@ impl CodexWarmSession {
             return Err("Codex 热会话已关闭".into());
         }
 
+        let slash_action = if force_compact {
+            CodexSlashAction::Compact
+        } else {
+            parse_codex_slash_action(&turn.prompt, !turn.attachments.is_empty())
+        };
+        let is_compact_turn = matches!(slash_action, CodexSlashAction::Compact);
+
         let local_turn_id = format!(
             "codex-turn-{}",
             self.core.next_turn_seq.fetch_add(1, Ordering::SeqCst)
@@ -1257,29 +1426,42 @@ impl CodexWarmSession {
                 .active_turn
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if active.is_some() {
+            if !self.core.alive.load(Ordering::SeqCst) || self.core.closing.load(Ordering::SeqCst) {
+                return Err("Codex 热会话已关闭".into());
+            }
+            if active.is_some() || self.core.finishing_turn.load(Ordering::SeqCst) {
                 return Err("Codex 当前仍有进行中的轮次，请等待完成或先中断".into());
             }
-            *active = Some(ActiveTurnState::new(local_turn_id.clone(), compact_done_tx));
+            if self.core.rewinding.load(Ordering::SeqCst) {
+                return Err("Codex 当前正在执行回退操作，请等待完成后再发起新轮次".into());
+            }
+            *active = Some(ActiveTurnState::new(
+                local_turn_id.clone(),
+                compact_done_tx,
+                is_compact_turn,
+            ));
+            self.core.busy.store(true, Ordering::SeqCst);
         }
         self.core
             .subagent_tracker
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset_for_new_turn();
-        self.core.busy.store(true, Ordering::SeqCst);
         self.core
             .hub
             .emit(AgentEvent::TurnStarted(local_turn_id.clone()));
 
-        let slash_action = if force_compact {
-            CodexSlashAction::Compact
-        } else {
-            parse_codex_slash_action(&turn.prompt, !turn.attachments.is_empty())
-        };
-
         let rpc_res = match slash_action {
             CodexSlashAction::Compact => {
+                self.core
+                    .hub
+                    .emit(AgentEvent::CompactionStatus(CompactionStatusEvent {
+                        phase: CompactionPhase::Started,
+                        summary: None,
+                        error: None,
+                        pre_tokens: None,
+                        post_tokens: None,
+                    }));
                 self.core
                     .lease
                     .server()
@@ -1422,22 +1604,36 @@ impl CodexWarmSession {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let mut active = self
-                        .core
-                        .active_turn
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some(cur) = active.as_mut() {
-                        if cur.turn_id == local_turn_id {
-                            if !self.core.is_codex_turn_retired(ctid) {
-                                cur.codex_turn_id = Some(ctid.to_string());
-                                self.core.lease.register_turn(ctid);
+                    let should_record_cp = {
+                        let mut active = self
+                            .core
+                            .active_turn
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(cur) = active.as_mut() {
+                            if cur.turn_id == local_turn_id {
+                                if !self.core.is_codex_turn_retired(ctid) {
+                                    cur.codex_turn_id = Some(ctid.to_string());
+                                    self.core.lease.register_turn(ctid);
+                                    !cur.is_compact_turn
+                                } else {
+                                    false
+                                }
+                            } else {
+                                self.core.retire_codex_turn_id(ctid);
+                                false
                             }
                         } else {
                             self.core.retire_codex_turn_id(ctid);
+                            false
                         }
-                    } else {
-                        self.core.retire_codex_turn_id(ctid);
+                    };
+                    if should_record_cp {
+                        crate::native_ops::handle_turn_started_checkpoint(
+                            &self.core,
+                            ctid,
+                            &local_turn_id,
+                        );
                     }
                 }
                 Ok(local_turn_id)
@@ -1695,8 +1891,17 @@ impl AgentSessionResource for CodexWarmSession {
 
     async fn compact(
         &self,
-        _instructions: Option<String>,
+        instructions: Option<String>,
     ) -> zpf_sdk::Result<WitResult<(), String>> {
+        if instructions
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Ok(WitResult::Err(
+                "Codex 原生 thread/compact/start 不支持自定义压缩指令".into(),
+            ));
+        }
         let (tx, rx) = oneshot::channel();
         let req = TurnRequest {
             prompt: "/compact".into(),
@@ -1766,12 +1971,18 @@ impl AgentSessionResource for CodexWarmSession {
         }
     }
 
-    async fn fork(&self, _req: ForkRequest) -> zpf_sdk::Result<WitResult<ForkResult, String>> {
-        Ok(WitResult::Err("Codex 当前不支持原生会话分叉".into()))
+    async fn fork(&self, req: ForkRequest) -> zpf_sdk::Result<WitResult<ForkResult, String>> {
+        match crate::native_ops::fork_session(&self.core, req).await {
+            Ok(res) => Ok(WitResult::Ok(res)),
+            Err(err) => Ok(WitResult::Err(err)),
+        }
     }
 
-    async fn rewind(&self, _req: RewindRequest) -> zpf_sdk::Result<WitResult<RewindResult, String>> {
-        Ok(WitResult::Err("Codex 当前不支持原生会话回退".into()))
+    async fn rewind(&self, req: RewindRequest) -> zpf_sdk::Result<WitResult<RewindResult, String>> {
+        match crate::native_ops::rewind_session(&self.core, req).await {
+            Ok(res) => Ok(WitResult::Ok(res)),
+            Err(err) => Ok(WitResult::Err(err)),
+        }
     }
 
     async fn enqueue_followup(
@@ -1799,11 +2010,16 @@ impl AgentSessionResource for CodexWarmSession {
         &self,
         _req: SideQuestionRequest,
     ) -> zpf_sdk::Result<WitResult<SideQuestionResult, String>> {
-        Ok(WitResult::Err("Codex 当前不支持原生支线问答".into()))
+        Ok(WitResult::Err(
+            "Codex 不支持独立原生支线问答 RPC，请通过编排层临时分叉（ephemeral-fork）执行".into(),
+        ))
     }
 
     async fn get_session_diff(&self) -> zpf_sdk::Result<WitResult<Option<TurnDiffEvent>, String>> {
-        Ok(WitResult::Err("Codex 当前不支持原生会话 Diff 查询".into()))
+        match crate::native_ops::get_session_diff(&self.core) {
+            Ok(diff) => Ok(WitResult::Ok(diff)),
+            Err(err) => Ok(WitResult::Err(err)),
+        }
     }
 
     async fn health_check(&self) -> zpf_sdk::Result<SessionHealth> {

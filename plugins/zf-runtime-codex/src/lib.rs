@@ -4,6 +4,7 @@
 //! 真实双向 `requestApproval` / `requestUserInput` 桥接与 `collabAgentToolCall` 嵌套 Subagent。
 
 pub mod materialize;
+pub mod native_ops;
 pub mod permissions;
 pub mod session_v3;
 pub mod shared_server;
@@ -23,9 +24,9 @@ use tokio::process::Command;
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
     AttachmentItem, AuthState, AuthStatus, EnvPair, HookCapabilities, ModelDescriptor,
-    OptionChoice, OptionDescriptor, OptionKind, OptionRole, RuntimeCapability, RuntimeInfo,
-    SessionOpenSpec, SkillDeliveryMode, SkillRootSpec, SlashCommandDescriptor, SteeringMode,
-    TransportMode,
+    OptionChoice, OptionDescriptor, OptionKind, OptionRole, RewindSupport, RuntimeCapability,
+    RuntimeInfo, SessionOpenSpec, SideQuestionMode, SkillDeliveryMode, SkillRootSpec,
+    SlashCommandDescriptor, SteeringMode, TransportMode,
 };
 use zf_runtime_kit::acp_modes::extract_context_window;
 use zf_runtime_kit::command_scan::{
@@ -112,7 +113,7 @@ pub fn codex_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability 
     RuntimeCapability {
         transport: TransportMode::AppServer,
         supports_resume: true,
-        supports_fork: false,
+        supports_fork: true,
         supports_followup: true,
         steering: SteeringMode::InjectLive,
         supports_mcp: true,
@@ -135,10 +136,10 @@ pub fn codex_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability 
             session_start: true,
             pre_compact: true,
         },
-        rewind: zf_contracts::zeroflow_runtime::types::RewindSupport::None,
+        rewind: RewindSupport::HistoryOnly,
         supports_staged_rewind: false,
-        side_question: zf_contracts::zeroflow_runtime::types::SideQuestionMode::None,
-        supports_turn_diff: false,
+        side_question: SideQuestionMode::EphemeralFork,
+        supports_turn_diff: true,
         supports_auto_compaction_toggle: false,
         supports_native_followup_queue: false,
         supports_queue_mode: false,

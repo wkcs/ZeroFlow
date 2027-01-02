@@ -4,6 +4,7 @@
 //! 符号链接逃逸与 `.git` 写物理锁守护及 `pi-subagents` 结构化子代理事件解析。
 
 pub mod materialize;
+pub mod native_ops;
 pub mod session_v3;
 pub mod subagent;
 
@@ -20,9 +21,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    AuthState, AuthStatus,
-    AttachmentItem, EnvPair, HookCapabilities, ModelDescriptor, RuntimeCapability, RuntimeInfo,
-    SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode, TransportMode,
+    AttachmentItem, AuthState, AuthStatus, EnvPair, HookCapabilities, ModelDescriptor,
+    RewindSupport, RuntimeCapability, RuntimeInfo, SessionOpenSpec, SideQuestionMode,
+    SkillDeliveryMode, SlashCommandDescriptor, SteeringMode, TransportMode,
 };
 use zf_runtime_kit::command_scan::{
     classify_slash_command_kind, scan_markdown_commands, CommandScanRoot,
@@ -54,7 +55,7 @@ pub fn pi_capabilities(supports_mcp: bool, supports_reasoning_effort: bool) -> R
     RuntimeCapability {
         transport: TransportMode::AppServer,
         supports_resume: true,
-        supports_fork: false,
+        supports_fork: true,
         supports_followup: true,
         steering: SteeringMode::InjectLive,
         supports_mcp,
@@ -77,13 +78,13 @@ pub fn pi_capabilities(supports_mcp: bool, supports_reasoning_effort: bool) -> R
             session_start: true,
             pre_compact: true,
         },
-        rewind: zf_contracts::zeroflow_runtime::types::RewindSupport::None,
+        rewind: RewindSupport::HistoryOnly,
         supports_staged_rewind: false,
-        side_question: zf_contracts::zeroflow_runtime::types::SideQuestionMode::None,
+        side_question: SideQuestionMode::EphemeralFork,
         supports_turn_diff: false,
-        supports_auto_compaction_toggle: false,
-        supports_native_followup_queue: false,
-        supports_queue_mode: false,
+        supports_auto_compaction_toggle: true,
+        supports_native_followup_queue: true,
+        supports_queue_mode: true,
     }
 }
 
