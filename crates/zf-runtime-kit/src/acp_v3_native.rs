@@ -21,11 +21,37 @@ use crate::acp::{
     build_prompt_blocks, extract_context_window, is_method_not_found_error, write_json_line,
     RpcError,
 };
-use crate::acp_v3::{AcpWarmCore, TurnOutcome};
+use crate::acp_v3::{AcpWarmCore, ActiveTurnState, SessionActivity, TurnOutcome};
 use crate::diff_parser::parse_unified_diff;
 
 /// 从 ACP `tool_call` / `tool_call_update` 载荷提取结构化文件变更列表的函数签名。
 pub type ToolDiffExtractor = fn(&Value) -> Vec<FileDiffEntry>;
+
+/// ACP 原生 `/compact` 门控策略：确保运行期执行门禁与各插件能力声明严格一致，
+/// 杜绝未声明压缩能力的插件被服务端命令广播绕过。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AcpCompactPolicy {
+    /// 严禁通过 `/compact` 执行压缩，忽略一切 `available_commands_update`（OpenCode 3A / DSH 3A）。
+    #[default]
+    Disabled,
+    /// 始终允许通过 `/compact` 执行压缩（Grok）。
+    Always,
+    /// 默认允许（可由 `probe` 结果初始化）；收到非空 `available_commands_update` 不含 `compact` 时实时降级（Agy）。
+    DefaultEnabledUnlessOmitted { initial_enabled: bool },
+    /// 仅按 `available_commands_update` 实时判定（可由 `probe` 结果初始化），每次命令更新实时覆盖（Qoder）。
+    DynamicCommandOnly { initial_enabled: bool },
+}
+
+impl AcpCompactPolicy {
+    pub(crate) fn initial_enabled(self) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Always => true,
+            Self::DefaultEnabledUnlessOmitted { initial_enabled }
+            | Self::DynamicCommandOnly { initial_enabled } => initial_enabled,
+        }
+    }
+}
 
 /// ACP v3 运行时方言钩子配置（全部字段默认关闭，保证未声明能力的运行时零误触发）。
 #[derive(Clone, Default, Debug)]
@@ -34,8 +60,10 @@ pub struct AcpDialectHooks {
     pub ignore_usage_during_compaction: bool,
     /// 运行中收到 `steer_turn` 时直接向活动会话发送并发 `session/prompt`（Agy 专用）。
     pub prompt_steers: bool,
-    /// 是否默认支持通过 `/compact [instructions]` 在 `session/prompt` 通道触发压缩。
+    /// 是否默认支持通过 `/compact [instructions]` 在 `session/prompt` 通道触发压缩（兼容字段；若同时指定了非 `Disabled` 的 `compact_policy` 则以后者为准）。
     pub compact_via_slash: bool,
+    /// 精细化 `/compact` 门控策略（优先于 `compact_via_slash`）。
+    pub compact_policy: AcpCompactPolicy,
     /// 通过 `/compact` 触发压缩时是否允许附带自定义指令。
     pub compact_supports_instructions: bool,
     /// 原生分叉 RPC 方法名（如 `Some("session/fork")` / `Some("x.ai/session/fork")`；`None` 表示不支持）。
@@ -48,15 +76,27 @@ pub struct AcpDialectHooks {
     pub model_context_window_hint: Option<u64>,
 }
 
+impl AcpDialectHooks {
+    /// 解析当前生效的 `/compact` 门控策略。
+    pub fn effective_compact_policy(&self) -> AcpCompactPolicy {
+        match self.compact_policy {
+            AcpCompactPolicy::Disabled if self.compact_via_slash => AcpCompactPolicy::Always,
+            policy => policy,
+        }
+    }
+}
+
 /// 生成用户消息文本的确定性 BLAKE3 截断指纹（32 字符十六进制），供 Agy 按消息点分叉/回退锚定。
 pub fn compute_message_fingerprint(text: &str) -> String {
     let hex = blake3::hash(text.as_bytes()).to_hex();
     hex[..32].to_string()
 }
 
-/// 每会话用户消息指纹出现次数追踪器，生成带确定性 `fingerprint` 与 `occurrence` 的 `CheckpointRef`。
+/// 每会话用户消息指纹出现次数追踪器：
+/// 按轮次顺序保存 `(turn_id, fingerprint)`，在 Agy 历史回退后精确裁切目标点及之后记录并重算 `counts`。
 #[derive(Default)]
 pub(crate) struct MessageFingerprintTracker {
+    history: Vec<(String, String)>,
     counts: HashMap<String, u32>,
 }
 
@@ -66,6 +106,7 @@ impl MessageFingerprintTracker {
         let entry = self.counts.entry(fp.clone()).or_insert(0);
         let occurrence = *entry;
         *entry = entry.saturating_add(1);
+        self.history.push((turn_id.to_string(), fp.clone()));
         CheckpointRef {
             checkpoint_id: turn_id.to_string(),
             turn_id: turn_id.to_string(),
@@ -73,6 +114,50 @@ impl MessageFingerprintTracker {
             fingerprint: Some(fp),
             occurrence: Some(occurrence),
             includes_files: false,
+        }
+    }
+
+    /// 回退至 `target` 锚点成功后，裁切该锚点及其之后所有记录并重算各指纹出现次数。
+    pub(crate) fn truncate_from_checkpoint(&mut self, target: &CheckpointRef) {
+        let target_ids = [
+            Some(target.turn_id.as_str()),
+            Some(target.checkpoint_id.as_str()),
+            target.user_message_id.as_deref(),
+        ];
+        let cut_idx = self
+            .history
+            .iter()
+            .position(|(tid, _)| {
+                target_ids
+                    .iter()
+                    .flatten()
+                    .any(|id| !id.trim().is_empty() && tid == id)
+            })
+            .or_else(|| {
+                let fp = target.fingerprint.as_deref()?.trim();
+                if fp.is_empty() {
+                    return None;
+                }
+                let want_occ = target.occurrence.unwrap_or(0);
+                let mut seen = 0u32;
+                self.history.iter().position(|(_, h_fp)| {
+                    if h_fp == fp {
+                        if seen == want_occ {
+                            return true;
+                        }
+                        seen = seen.saturating_add(1);
+                    }
+                    false
+                })
+            });
+
+        if let Some(idx) = cut_idx {
+            self.history.truncate(idx);
+            self.counts.clear();
+            for (_, fp) in &self.history {
+                let entry = self.counts.entry(fp.clone()).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
         }
     }
 }
@@ -311,37 +396,104 @@ pub fn extract_acp_usage_update(
     fallback_window: Option<u64>,
 ) -> Option<ContextUsageSnapshot> {
     let update_meta = update.get("_meta");
+    let meta_only_sources = [update_meta, meta];
     let all_sources = [Some(update), update_meta, meta];
     let meta_sources = [update_meta, meta, Some(update)];
 
-    let is_usage_update = update.get("sessionUpdate").and_then(Value::as_str) == Some("usage_update");
+    let session_update = update.get("sessionUpdate").and_then(Value::as_str);
+    let is_usage_update = session_update == Some("usage_update");
+    let is_models_update = session_update == Some("x.ai/models/update");
 
-    let used_opt = lookup_u64_in_sources(
-        &all_sources,
-        &[
-            "used",
-            "usedTokens",
-            "used_tokens",
-            "totalTokens",
-            "total_tokens",
-        ],
-    );
-    let window_from_payload = lookup_u64_in_sources(
-        &all_sources,
-        &[
-            "size",
-            "contextWindow",
-            "context_window",
-            "totalContextTokens",
-            "total_context_tokens",
-        ],
-    )
-    .filter(|&w| w > 0)
-    .or_else(|| extract_model_context_window_update(update, None));
+    // 仅标准 `usage_update` 允许扫描 `update` 顶层泛型短键 `used`/`size`；
+    // 非 `usage_update` 通知严禁扫描 `update` 顶层泛型短键，防止文件字节数等无关字段污染 `cached_context_window`。
+    let used_opt = if is_usage_update {
+        lookup_u64_in_sources(
+            &all_sources,
+            &[
+                "used",
+                "usedTokens",
+                "used_tokens",
+                "totalTokens",
+                "total_tokens",
+            ],
+        )
+    } else {
+        lookup_u64_in_sources(
+            &meta_only_sources,
+            &[
+                "used",
+                "usedTokens",
+                "used_tokens",
+                "totalTokens",
+                "total_tokens",
+            ],
+        )
+        .or_else(|| {
+            lookup_u64_in_sources(
+                &[Some(update)],
+                &["usedTokens", "used_tokens", "totalTokens", "total_tokens"],
+            )
+        })
+    };
 
-    let category_meta = lookup_val_in_sources(&meta_sources, &["codebuddy.ai/usageByCategory"]);
-    let raw_breakdown = lookup_val_in_sources(&all_sources, &["breakdown"]);
-    let cost_val = lookup_val_in_sources(&all_sources, &["cost"]);
+    let window_from_payload = if is_usage_update {
+        lookup_u64_in_sources(
+            &all_sources,
+            &[
+                "size",
+                "contextWindow",
+                "context_window",
+                "totalContextTokens",
+                "total_context_tokens",
+            ],
+        )
+        .filter(|&w| w > 0)
+        .or_else(|| extract_model_context_window_update(update, None))
+    } else {
+        lookup_u64_in_sources(
+            &meta_only_sources,
+            &[
+                "size",
+                "contextWindow",
+                "context_window",
+                "totalContextTokens",
+                "total_context_tokens",
+            ],
+        )
+        .filter(|&w| w > 0)
+        .or_else(|| {
+            if is_models_update || session_update.is_none() {
+                extract_model_context_window_update(update, None)
+            } else {
+                lookup_u64_in_sources(
+                    &[Some(update)],
+                    &[
+                        "contextWindow",
+                        "context_window",
+                        "totalContextTokens",
+                        "total_context_tokens",
+                    ],
+                )
+                .filter(|&w| w > 0)
+            }
+        })
+    };
+
+    let category_meta = if is_usage_update {
+        lookup_val_in_sources(&meta_sources, &["codebuddy.ai/usageByCategory"])
+    } else {
+        lookup_val_in_sources(&meta_only_sources, &["codebuddy.ai/usageByCategory"])
+    };
+    let raw_breakdown = if is_usage_update {
+        lookup_val_in_sources(&all_sources, &["breakdown"])
+    } else {
+        lookup_val_in_sources(&meta_only_sources, &["breakdown"])
+    };
+    let cost_val = if is_usage_update {
+        lookup_val_in_sources(&all_sources, &["cost"])
+    } else {
+        lookup_val_in_sources(&meta_only_sources, &["cost"])
+    };
 
     // 避免普通文本/工具通知在不含任何用量信号时误发射 0 占用快照
     if !is_usage_update && used_opt.is_none() && category_meta.is_none() {
@@ -358,17 +510,22 @@ pub fn extract_acp_usage_update(
     let context_window = window_from_payload.or_else(|| fallback_window.filter(|&w| w > 0))?;
     let used_tokens = used_opt.unwrap_or(0);
 
+    let extra_sources: &[Option<&Value>] = if is_usage_update {
+        &all_sources
+    } else {
+        &meta_only_sources
+    };
     let auto_compact_window = lookup_u64_in_sources(
-        &all_sources,
+        extra_sources,
         &["autoCompactWindow", "auto_compact_window"],
     );
     let cache_read_tokens = lookup_u64_in_sources(
-        &all_sources,
+        extra_sources,
         &["cacheReadTokens", "cache_read_tokens"],
     )
     .unwrap_or(0);
     let cache_write_tokens = lookup_u64_in_sources(
-        &all_sources,
+        extra_sources,
         &["cacheWriteTokens", "cache_write_tokens"],
     )
     .unwrap_or(0);
@@ -682,11 +839,85 @@ impl TurnDiffAccumulator {
     pub(crate) fn latest_snapshot(&self) -> Option<TurnDiffEvent> {
         self.latest.clone()
     }
+
+    pub(crate) fn clear_all(&mut self) {
+        self.turn_files.clear();
+        self.latest = None;
+    }
+}
+
+impl ActiveTurnState {
+    /// 归并并发 `prompt_steers` 中先到达的 prompt 终态，杜绝先到错误或中断被后到成功应答吞没。
+    pub(crate) fn merge_outcome(&mut self, outcome: TurnOutcome) {
+        match outcome {
+            TurnOutcome::Completed { interrupted } => {
+                if interrupted {
+                    self.any_interrupted = true;
+                }
+            }
+            TurnOutcome::Failed { error, interrupted } => {
+                if interrupted {
+                    self.any_interrupted = true;
+                } else if self.pending_error.is_none() {
+                    self.pending_error = Some(error);
+                }
+            }
+        }
+    }
+
+    /// 按已归并状态计算轮次最终终态。
+    pub(crate) fn aggregated_outcome(&self) -> TurnOutcome {
+        let user_interrupted = self.interrupted || self.force_killed;
+        if let Some(err) = self.pending_error.clone() {
+            if user_interrupted {
+                TurnOutcome::Completed { interrupted: true }
+            } else {
+                TurnOutcome::Failed {
+                    error: err,
+                    interrupted: false,
+                }
+            }
+        } else {
+            TurnOutcome::Completed {
+                interrupted: user_interrupted || self.any_interrupted,
+            }
+        }
+    }
 }
 
 /// 将 3.2.0 原生控制流（并发 `prompt_steers`、`/compact` 状态机、`fork`、`rewind`、
 /// `get_session_diff` 与上下文占用记录）集中挂在 `AcpWarmCore` 上，保持 `acp_v3.rs` 精简可控。
 impl AcpWarmCore {
+    pub(crate) fn update_compact_availability_from_commands(
+        &self,
+        cmds: &[SlashCommandDescriptor],
+    ) {
+        match self.dialect.effective_compact_policy() {
+            AcpCompactPolicy::Disabled | AcpCompactPolicy::Always => {}
+            AcpCompactPolicy::DefaultEnabledUnlessOmitted { .. } => {
+                if !cmds.is_empty() {
+                    self.dynamic_compact_enabled
+                        .store(has_compact_slash_command(cmds), Ordering::SeqCst);
+                }
+            }
+            AcpCompactPolicy::DynamicCommandOnly { .. } => {
+                self.dynamic_compact_enabled
+                    .store(has_compact_slash_command(cmds), Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub(crate) fn is_compact_allowed(&self) -> bool {
+        match self.dialect.effective_compact_policy() {
+            AcpCompactPolicy::Disabled => false,
+            AcpCompactPolicy::Always => true,
+            AcpCompactPolicy::DefaultEnabledUnlessOmitted { .. }
+            | AcpCompactPolicy::DynamicCommandOnly { .. } => {
+                self.dynamic_compact_enabled.load(Ordering::SeqCst)
+            }
+        }
+    }
+
     pub(crate) fn should_ignore_usage_now(&self) -> bool {
         self.dialect.ignore_usage_during_compaction
             && self.compacting_rpc_id.load(Ordering::SeqCst) != 0
@@ -724,20 +955,48 @@ impl AcpWarmCore {
         self.hub.emit(AgentEvent::ContextUsage(snap));
     }
 
-    /// 递减活跃轮次的在途 `session/prompt` 计数（支撑 Agy 并发 `prompt_steers`），仅在最后一个在途请求结束时收口轮次。
+    /// 归并在途 `session/prompt` 终态并递减计数（支撑 Agy 并发 `prompt_steers`），
+    /// 仅在最后一个在途请求结束时以聚合终态收口轮次，绝不吞噬先到的错误或中断。
     pub(crate) async fn complete_prompt_in_turn(&self, turn_id: &str, outcome: TurnOutcome) {
-        let should_finish = {
-            let mut guard = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.as_mut() {
-                Some(cur) if cur.turn_id == turn_id => {
+        let final_outcome = {
+            let mut guard = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut *guard {
+                SessionActivity::Turn(cur) if cur.turn_id == turn_id => {
+                    cur.merge_outcome(outcome);
                     cur.in_flight_prompts = cur.in_flight_prompts.saturating_sub(1);
-                    cur.in_flight_prompts == 0
+                    if cur.in_flight_prompts == 0 {
+                        Some(cur.aggregated_outcome())
+                    } else {
+                        None
+                    }
                 }
-                _ => false,
+                _ => None,
             }
         };
-        if should_finish {
-            self.finish_active_turn(Some(turn_id), outcome).await;
+        if let Some(agg) = final_outcome {
+            self.finish_active_turn(Some(turn_id), agg).await;
+        }
+    }
+
+    /// 回退未成功发出的并发 steer prompt 计数；若主 prompt 已先结束导致计数归零，
+    /// 立即按主 prompt 留存的聚合终态收口轮次，避免 `activity`/`busy` 永久卡死。
+    async fn rollback_steer_prompt(&self, turn_id: &str) {
+        let final_outcome = {
+            let mut guard = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut *guard {
+                SessionActivity::Turn(cur) if cur.turn_id == turn_id => {
+                    cur.in_flight_prompts = cur.in_flight_prompts.saturating_sub(1);
+                    if cur.in_flight_prompts == 0 {
+                        Some(cur.aggregated_outcome())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(agg) = final_outcome {
+            self.finish_active_turn(Some(turn_id), agg).await;
         }
     }
 
@@ -753,8 +1012,8 @@ impl AcpWarmCore {
             return WitResult::Err(format!("{} ACP 会话已关闭", self.runtime_name));
         }
         let active_tid = {
-            let mut guard = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(cur) = guard.as_mut() else {
+            let mut guard = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            let SessionActivity::Turn(cur) = &mut *guard else {
                 return WitResult::Err("当前无活跃回合可注入 steering".into());
             };
             if !turn_id.is_empty() && cur.turn_id != turn_id {
@@ -766,11 +1025,7 @@ impl AcpWarmCore {
         let (rpc_id, rx) = match self.register_rpc_waiter().await {
             Ok(pair) => pair,
             Err(err) => {
-                self.complete_prompt_in_turn(
-                    &active_tid,
-                    TurnOutcome::Completed { interrupted: false },
-                )
-                .await;
+                self.rollback_steer_prompt(&active_tid).await;
                 return WitResult::Err(err);
             }
         };
@@ -783,10 +1038,7 @@ impl AcpWarmCore {
         });
         if let Err(err) = write_json_line(&self.stdin, &payload).await {
             self.pending_rpc.lock().await.waiters.remove(&rpc_id);
-            let mut guard = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cur) = guard.as_mut().filter(|c| c.turn_id == active_tid) {
-                cur.in_flight_prompts = cur.in_flight_prompts.saturating_sub(1);
-            }
+            self.rollback_steer_prompt(&active_tid).await;
             return WitResult::Err(err);
         }
         let core_watch = Arc::clone(self);
@@ -823,7 +1075,7 @@ impl AcpWarmCore {
         &self,
         instructions: Option<String>,
     ) -> WitResult<(), String> {
-        if !self.dialect.compact_via_slash && !self.seen_compact_command.load(Ordering::SeqCst) {
+        if !self.is_compact_allowed() {
             return WitResult::Err(format!("{} 当前不支持 ACP 原生会话压缩", self.runtime_name));
         }
         let prompt_text = match build_compact_slash_prompt(
@@ -840,37 +1092,59 @@ impl AcpWarmCore {
         let Some(sid) = self.session_id.lock().await.clone() else {
             return WitResult::Err("ACP 会话尚未绑定 sessionId".into());
         };
-        if self.busy.swap(true, Ordering::SeqCst) {
-            return WitResult::Err("当前有进行中的轮次，无法执行会话压缩".into());
-        }
-        let (rpc_id, rx) = match self.register_rpc_waiter().await {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.busy.store(false, Ordering::SeqCst);
-                return WitResult::Err(err);
+        {
+            let mut act = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            match &*act {
+                SessionActivity::Idle => {
+                    *act = SessionActivity::Compacting;
+                    self.busy.store(true, Ordering::SeqCst);
+                }
+                SessionActivity::Turn(_) | SessionActivity::TurnFinishing => {
+                    return WitResult::Err("当前有进行中的轮次，无法执行会话压缩".into());
+                }
+                SessionActivity::Compacting => {
+                    return WitResult::Err("当前已有进行中的会话压缩，请等待完成".into());
+                }
+                SessionActivity::Rewinding => {
+                    return WitResult::Err("当前正在执行会话回退，无法执行会话压缩".into());
+                }
             }
-        };
-        let pre_tokens = {
-            let v = self.last_used_tokens.load(Ordering::SeqCst);
-            (v > 0).then_some(v)
-        };
+        }
         struct CompactGuard<'a> {
             core: &'a AcpWarmCore,
             rpc_id: u64,
         }
         impl Drop for CompactGuard<'_> {
             fn drop(&mut self) {
-                let _ = self.core.compacting_rpc_id.compare_exchange(
-                    self.rpc_id,
-                    0,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                );
-                self.core.busy.store(false, Ordering::SeqCst);
+                if self.rpc_id != 0 {
+                    let _ = self.core.compacting_rpc_id.compare_exchange(
+                        self.rpc_id,
+                        0,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                }
+                let mut act = self.core.activity.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*act, SessionActivity::Compacting) {
+                    *act = SessionActivity::Idle;
+                    self.core.busy.store(false, Ordering::SeqCst);
+                }
             }
         }
+        let mut guard = CompactGuard {
+            core: self,
+            rpc_id: 0,
+        };
+        let (rpc_id, rx) = match self.register_rpc_waiter().await {
+            Ok(pair) => pair,
+            Err(err) => return WitResult::Err(err),
+        };
+        let pre_tokens = {
+            let v = self.last_used_tokens.load(Ordering::SeqCst);
+            (v > 0).then_some(v)
+        };
+        guard.rpc_id = rpc_id;
         self.compacting_rpc_id.store(rpc_id, Ordering::SeqCst);
-        let _guard = CompactGuard { core: self, rpc_id };
         self.hub
             .emit(AgentEvent::CompactionStatus(CompactionStatusEvent {
                 phase: CompactionPhase::Started,
@@ -902,7 +1176,7 @@ impl AcpWarmCore {
                 }
             }
         };
-        drop(_guard);
+        drop(guard);
 
         match rpc_res {
             Ok(val) => {
@@ -987,7 +1261,7 @@ impl AcpWarmCore {
         }
     }
 
-    /// 原生历史回退（仅 Agy `rewind_via_agy_fork_meta` 路线；严格拒绝 `revert_files=true` 与两阶段暂存动作）。
+    /// 原生历史回退（仅 Agy `rewind_via_agy_fork_meta` 路线；严格拒绝 `revert_files=true`、两阶段暂存动作与忙态回退）。
     pub(crate) async fn rewind_native(
         &self,
         req: RewindRequest,
@@ -1002,6 +1276,40 @@ impl AcpWarmCore {
         let Some(sid) = self.session_id.lock().await.clone() else {
             return WitResult::Err("ACP 会话尚未绑定 sessionId".into());
         };
+        {
+            let mut act = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            match &*act {
+                SessionActivity::Idle => {
+                    *act = SessionActivity::Rewinding;
+                    self.busy.store(true, Ordering::SeqCst);
+                }
+                SessionActivity::Turn(_) | SessionActivity::TurnFinishing => {
+                    return WitResult::Err(
+                        "当前有进行中的轮次，请先中止或等待完成后再执行会话回退".into(),
+                    );
+                }
+                SessionActivity::Compacting => {
+                    return WitResult::Err(
+                        "当前正在执行会话压缩，请等待压缩完成后再执行会话回退".into(),
+                    );
+                }
+                SessionActivity::Rewinding => {
+                    return WitResult::Err("当前已有进行中的会话回退，请等待完成".into());
+                }
+            }
+        }
+        struct RewindGuard<'a>(&'a AcpWarmCore);
+        impl Drop for RewindGuard<'_> {
+            fn drop(&mut self) {
+                let mut act = self.0.activity.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*act, SessionActivity::Rewinding) {
+                    *act = SessionActivity::Idle;
+                    self.0.busy.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        let _rewind_guard = RewindGuard(self);
+
         let method = self.dialect.fork_rpc_method.unwrap_or("session/fork");
         let mcp_arr = self.mcp_servers_json.lock().await.clone();
         let params = build_acp_fork_params(&sid, &self.cwd, &mcp_arr, Some(&cp), true);
@@ -1009,6 +1317,14 @@ impl AcpWarmCore {
             Ok(res) => match extract_fork_session_id(&res) {
                 Some(new_sid) => {
                     *self.session_id.lock().await = Some(new_sid.clone());
+                    self.fingerprint_tracker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .truncate_from_checkpoint(&cp);
+                    self.diff_accumulator
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_all();
                     self.hub.emit(AgentEvent::SessionBound(new_sid.clone()));
                     WitResult::Ok(RewindResult {
                         new_session_id: Some(new_sid),
@@ -1124,5 +1440,235 @@ mod tests {
         assert_eq!((diffs[1].additions, diffs[1].deletions), (2, 1));
         assert_eq!(diffs[2].status, "deleted");
         assert_eq!((diffs[2].additions, diffs[2].deletions), (0, 1));
+    }
+
+    #[test]
+    fn non_usage_update_never_scans_top_level_size_or_used() {
+        let tool_with_meta = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-1",
+            "size": 4096,
+            "used": 128,
+            "cost": 999,
+            "_meta": { "totalTokens": 24000 }
+        });
+        let snap = extract_acp_usage_update(&tool_with_meta, None, Some(131072)).unwrap();
+        assert_eq!(snap.used_tokens, 24000);
+        assert_eq!(snap.context_window, 131072);
+        assert!(
+            snap.breakdown_json.is_none(),
+            "非 usage_update 不得把顶层无关 cost 字段塞入 breakdown_json"
+        );
+
+        let tool_without_meta = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-2",
+            "size": 4096,
+            "used": 128
+        });
+        assert!(
+            extract_acp_usage_update(&tool_without_meta, None, Some(131072)).is_none(),
+            "不含 _meta 用量信号的非 usage_update 不得误触发 ContextUsage"
+        );
+    }
+
+    #[test]
+    fn fingerprint_tracker_truncates_and_recounts_after_rewind() {
+        let mut tracker = MessageFingerprintTracker::default();
+        let cp1 = tracker.record("t1", "alpha");
+        let cp2 = tracker.record("t2", "alpha");
+        let cp3 = tracker.record("t3", "beta");
+        assert_eq!(cp1.occurrence, Some(0));
+        assert_eq!(cp2.occurrence, Some(1));
+        assert_eq!(cp3.occurrence, Some(0));
+
+        tracker.truncate_from_checkpoint(&cp2);
+        let cp4 = tracker.record("t4", "alpha");
+        let cp5 = tracker.record("t5", "beta");
+        assert_eq!(cp4.occurrence, Some(1), "回退裁切 t2 后重发 alpha 序号必须归位为 1");
+        assert_eq!(cp5.occurrence, Some(0), "回退裁切 t3 后重发 beta 序号必须归位为 0");
+    }
+
+    #[test]
+    fn active_turn_state_merges_concurrent_prompt_error_and_interrupt() {
+        let mut st_err = ActiveTurnState {
+            turn_id: "t1".into(),
+            interrupted: false,
+            force_killed: false,
+            in_flight_prompts: 2,
+            pending_error: None,
+            any_interrupted: false,
+        };
+        st_err.merge_outcome(TurnOutcome::Failed {
+            error: "boom".into(),
+            interrupted: false,
+        });
+        st_err.merge_outcome(TurnOutcome::Completed { interrupted: false });
+        assert!(matches!(
+            st_err.aggregated_outcome(),
+            TurnOutcome::Failed { ref error, interrupted: false } if error == "boom"
+        ));
+
+        let mut st_int = ActiveTurnState {
+            turn_id: "t2".into(),
+            interrupted: false,
+            force_killed: false,
+            in_flight_prompts: 2,
+            pending_error: None,
+            any_interrupted: false,
+        };
+        st_int.merge_outcome(TurnOutcome::Completed { interrupted: true });
+        st_int.merge_outcome(TurnOutcome::Completed { interrupted: false });
+        assert!(matches!(
+            st_int.aggregated_outcome(),
+            TurnOutcome::Completed { interrupted: true }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steer_via_prompt_write_and_waiter_failures_recover_active_turn_and_busy() {
+        use std::os::unix::fs::PermissionsExt;
+        use zf_contracts::zeroflow_runtime::types::{InteractionMode, ToolPolicySpec};
+        use crate::acp_v3::{AcpWarmConfig, AcpWarmSession};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("fake-acp-steer-write-fail");
+        std::fs::write(
+            &fake,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-wf"}}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let make_warm = || {
+            let cfg = AcpWarmConfig {
+                binary: fake.clone(),
+                args: vec![],
+                cwd: tmp.path().to_path_buf(),
+                env: vec![],
+                runtime_name: "test-steer-fail".into(),
+                mcp_servers: vec![],
+                tool_policy: ToolPolicySpec {
+                    allow_shell: true,
+                    allow_file_write: true,
+                    allowed_tools: vec![],
+                    disallowed_tools: vec![],
+                    zf_bin_path: String::new(),
+                },
+                resume_session_id: None,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+                interaction_mode: InteractionMode::Default,
+                extra_options: vec![],
+                system_prompt: None,
+                prepend_system_prompt_on_first_turn: false,
+                around_session_open: None,
+                launch_only_modes: vec![],
+                launched_with_restart_only_mode: None,
+                effort_requires_restart_if_unsupported_live: false,
+                resource_guard: None,
+                dialect: AcpDialectHooks {
+                    prompt_steers: true,
+                    ..AcpDialectHooks::default()
+                },
+            };
+            AcpWarmSession::open(cfg)
+        };
+
+        // 1) write_json_line 失败路径：主 prompt 已留存错误且计数降至 0，steer 写失败后必须立即收口而非卡死
+        let warm1 = make_warm().await.unwrap();
+        let core1 = Arc::clone(warm1.core_for_test());
+        let sess1 = zf_contracts::zeroflow_runtime::adapter::AgentSession::local(warm1);
+        let mut rx1 = sess1.events(zpf_sdk::InvokeOpts::default()).await.unwrap();
+        {
+            *core1.stdin.lock().await = None;
+            let mut act = core1.activity.lock().unwrap();
+            *act = SessionActivity::Turn(ActiveTurnState {
+                turn_id: "t-write-fail".into(),
+                interrupted: false,
+                force_killed: false,
+                in_flight_prompts: 0,
+                pending_error: Some("primary failed first".into()),
+                any_interrupted: false,
+            });
+            core1.busy.store(true, Ordering::SeqCst);
+        }
+        let res1 = core1
+            .steer_via_prompt("s-wf".into(), "t-write-fail".into(), "steer".into(), vec![])
+            .await;
+        assert!(matches!(res1, WitResult::Err(_)), "写管道失败必须返回 Err");
+        assert!(!core1.busy.load(Ordering::SeqCst), "写失败后 busy 不得卡死为 true");
+        assert!(matches!(*core1.activity.lock().unwrap(), SessionActivity::Idle));
+        let mut saw_primary_err = false;
+        while let Ok(Some(Ok(ev))) =
+            tokio::time::timeout(Duration::from_secs(2), rx1.recv()).await
+        {
+            if let AgentEvent::TurnFailed(f) = ev {
+                if f.turn_id == "t-write-fail" && f.error.as_deref() == Some("primary failed first")
+                {
+                    saw_primary_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_primary_err, "写失败归零时必须按主 prompt 留存终态发射 TurnFailed");
+        let _ = sess1.close(zpf_sdk::InvokeOpts::default()).await;
+
+        // 2) register_rpc_waiter 失败路径：同样按主 prompt 留存终态收口且不卡死
+        let warm2 = make_warm().await.unwrap();
+        let core2 = Arc::clone(warm2.core_for_test());
+        let sess2 = zf_contracts::zeroflow_runtime::adapter::AgentSession::local(warm2);
+        let mut rx2 = sess2.events(zpf_sdk::InvokeOpts::default()).await.unwrap();
+        {
+            core2
+                .pending_rpc
+                .lock()
+                .await
+                .close_and_drain("closed for test".into());
+            let mut act = core2.activity.lock().unwrap();
+            *act = SessionActivity::Turn(ActiveTurnState {
+                turn_id: "t-waiter-fail".into(),
+                interrupted: false,
+                force_killed: false,
+                in_flight_prompts: 0,
+                pending_error: None,
+                any_interrupted: true,
+            });
+            core2.busy.store(true, Ordering::SeqCst);
+        }
+        let res2 = core2
+            .steer_via_prompt("s-wf".into(), "t-waiter-fail".into(), "steer".into(), vec![])
+            .await;
+        assert!(matches!(res2, WitResult::Err(_)), "register_rpc_waiter 失败必须返回 Err");
+        assert!(!core2.busy.load(Ordering::SeqCst), "waiter 失败后 busy 不得卡死为 true");
+        assert!(matches!(*core2.activity.lock().unwrap(), SessionActivity::Idle));
+        let mut saw_primary_int = false;
+        while let Ok(Some(Ok(ev))) =
+            tokio::time::timeout(Duration::from_secs(2), rx2.recv()).await
+        {
+            if let AgentEvent::TurnCompleted(c) = ev {
+                if c.turn_id == "t-waiter-fail" && c.interrupted {
+                    saw_primary_int = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_primary_int, "waiter 失败归零时必须按主 prompt 留存终态发射 interrupted=true");
+        let _ = sess2.close(zpf_sdk::InvokeOpts::default()).await;
     }
 }

@@ -37,7 +37,7 @@ use crate::acp_modes::{
 use crate::acp_subagent::{parse_available_commands_update, AcpSubagentTracker};
 use crate::acp_v3_native::{
     extract_acp_usage_update, extract_legacy_context_usage, extract_legacy_usage_update,
-    has_compact_slash_command, AcpDialectHooks, MessageFingerprintTracker, TurnDiffAccumulator,
+    AcpDialectHooks, MessageFingerprintTracker, TurnDiffAccumulator,
 };
 use crate::proc::{configure_isolated_command, kill_process_tree, process_group_has_descendants};
 
@@ -163,6 +163,19 @@ pub(crate) struct ActiveTurnState {
     pub(crate) interrupted: bool,
     pub(crate) force_killed: bool,
     pub(crate) in_flight_prompts: u32,
+    pub(crate) pending_error: Option<String>,
+    pub(crate) any_interrupted: bool,
+}
+
+/// 统一会话互斥活动态：串行门控 `start_turn`、`compact_native` 与 `rewind_native`，彻底消除 `busy` 与活跃轮次竞态。
+#[derive(Default)]
+pub(crate) enum SessionActivity {
+    #[default]
+    Idle,
+    Turn(ActiveTurnState),
+    TurnFinishing,
+    Compacting,
+    Rewinding,
 }
 
 struct PendingPermissionEntry {
@@ -212,19 +225,19 @@ pub(crate) struct AcpWarmCore {
     suppress_session_updates: AtomicBool,
     steering_supported: AtomicBool,
     has_native_modes: AtomicBool,
-    pub(crate) seen_compact_command: AtomicBool,
+    pub(crate) dynamic_compact_enabled: AtomicBool,
     pub(crate) cached_context_window: AtomicU64,
     pub(crate) last_used_tokens: AtomicU64,
     pub(crate) compacting_rpc_id: AtomicU64,
     pub(crate) alive: AtomicBool,
     pub(crate) busy: AtomicBool,
     pub(crate) closing: AtomicBool,
-    pub(crate) active_turn: std::sync::Mutex<Option<ActiveTurnState>>,
+    pub(crate) activity: std::sync::Mutex<SessionActivity>,
     pending_permissions: Mutex<HashMap<String, PendingPermissionEntry>>,
     pending_permission_count: AtomicU32,
     subagent_tracker: std::sync::Mutex<AcpSubagentTracker>,
     tool_states: std::sync::Mutex<HashMap<String, AcpToolCallState>>,
-    fingerprint_tracker: std::sync::Mutex<MessageFingerprintTracker>,
+    pub(crate) fingerprint_tracker: std::sync::Mutex<MessageFingerprintTracker>,
     pub(crate) diff_accumulator: std::sync::Mutex<TurnDiffAccumulator>,
     open_payload: Mutex<Value>,
     permission_modes: Mutex<Vec<PermissionModeDescriptor>>,
@@ -242,12 +255,11 @@ pub(crate) struct AcpWarmCore {
 
 impl AcpWarmCore {
     fn current_turn_id(&self) -> String {
-        self.active_turn
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|t| t.turn_id.clone())
-            .unwrap_or_default()
+        let act = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        match &*act {
+            SessionActivity::Turn(t) => t.turn_id.clone(),
+            _ => String::new(),
+        }
     }
 
     pub(crate) async fn register_rpc_waiter(
@@ -338,21 +350,24 @@ impl AcpWarmCore {
         }
     }
 
-    /// 原子收口当前活跃轮次（保证单轮只发射一次终态事件，且 `busy=false` 先于终态事件生效）。
+    /// 原子收口当前活跃轮次（保证单轮只发射一次终态事件，且 `activity=Idle` 与 `busy=false` 先于终态事件生效）。
     pub(crate) async fn finish_active_turn(
         &self,
         expected_turn_id: Option<&str>,
         outcome: TurnOutcome,
     ) {
         let taken = {
-            let mut guard = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
-            let matches = match (guard.as_ref(), expected_turn_id) {
-                (Some(cur), Some(tid)) => cur.turn_id == tid,
-                (Some(_), None) => true,
-                (None, _) => false,
+            let mut guard = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            let matches = match (&*guard, expected_turn_id) {
+                (SessionActivity::Turn(cur), Some(tid)) => cur.turn_id == tid,
+                (SessionActivity::Turn(_), None) => true,
+                _ => false,
             };
             if matches {
-                guard.take()
+                match std::mem::replace(&mut *guard, SessionActivity::TurnFinishing) {
+                    SessionActivity::Turn(t) => Some(t),
+                    _ => None,
+                }
             } else {
                 None
             }
@@ -393,8 +408,14 @@ impl AcpWarmCore {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
 
-        // 必须在发射 TurnCompleted/TurnFailed 之前置 busy=false，确保调用方紧随其后的 health_check 零竞态
-        self.busy.store(false, Ordering::SeqCst);
+        // 在同一 activity 互斥锁内先归位 Idle 与 busy=false，再发射终态事件，确保零竞态
+        {
+            let mut guard = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*guard, SessionActivity::TurnFinishing) {
+                *guard = SessionActivity::Idle;
+                self.busy.store(false, Ordering::SeqCst);
+            }
+        }
 
         if let Some(err) = error_msg {
             self.hub.emit(AgentEvent::TurnFailed(TurnTerminalEvent {
@@ -872,9 +893,7 @@ async fn handle_v3_session_update(core: &Arc<AcpWarmCore>, params: &Value) {
     match kind {
         "available_commands_update" => {
             let cmds = parse_available_commands_update(update);
-            if has_compact_slash_command(&cmds) {
-                core.seen_compact_command.store(true, Ordering::SeqCst);
-            }
+            core.update_compact_availability_from_commands(&cmds);
             core.hub.emit(AgentEvent::CommandsUpdated(cmds));
         }
         "subagent_update" | "subagent" | "subagent_lifecycle" => {
@@ -1154,6 +1173,7 @@ impl AcpWarmSession {
 
         let (hub, event_rx) = EventHub::new();
         let initial_window = cfg.dialect.model_context_window_hint.unwrap_or(0);
+        let initial_compact = cfg.dialect.effective_compact_policy().initial_enabled();
         let core = Arc::new(AcpWarmCore {
             runtime_name: cfg.runtime_name.clone(),
             cwd: cfg.cwd.display().to_string(),
@@ -1171,14 +1191,14 @@ impl AcpWarmSession {
             suppress_session_updates: AtomicBool::new(false),
             steering_supported: AtomicBool::new(false),
             has_native_modes: AtomicBool::new(false),
-            seen_compact_command: AtomicBool::new(false),
+            dynamic_compact_enabled: AtomicBool::new(initial_compact),
             cached_context_window: AtomicU64::new(initial_window),
             last_used_tokens: AtomicU64::new(0),
             compacting_rpc_id: AtomicU64::new(0),
             alive: AtomicBool::new(true),
             busy: AtomicBool::new(false),
             closing: AtomicBool::new(false),
-            active_turn: std::sync::Mutex::new(None),
+            activity: std::sync::Mutex::new(SessionActivity::Idle),
             pending_permissions: Mutex::new(HashMap::new()),
             pending_permission_count: AtomicU32::new(0),
             subagent_tracker: std::sync::Mutex::new(AcpSubagentTracker::new()),
@@ -1695,6 +1715,11 @@ impl AcpWarmSession {
     pub async fn permission_modes(&self) -> Vec<PermissionModeDescriptor> {
         self.core.permission_modes.lock().await.clone()
     }
+
+    #[cfg(test)]
+    pub(crate) fn core_for_test(&self) -> &Arc<AcpWarmCore> {
+        &self.core
+    }
 }
 
 #[zpf_sdk::async_trait]
@@ -1724,35 +1749,52 @@ impl AgentSessionResource for AcpWarmSession {
             return Ok(WitResult::Err("ACP 会话尚未绑定 sessionId".into()));
         };
 
-        // 单会话一次只允许一轮活跃 `session/prompt`
+        // 与 compact / rewind 共享同一 activity 互斥态，确保单会话一次仅允许一项活跃操作
         let turn_num = self.core.next_turn_seq.fetch_add(1, Ordering::SeqCst);
         let turn_id = format!("acp-turn-{turn_num}");
         {
-            let mut active = self
+            let mut act = self
                 .core
-                .active_turn
+                .activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if active.is_some() {
-                return Ok(WitResult::Err("当前已有进行中的 ACP 轮次，请等待结束或使用 steer".into()));
+            match &*act {
+                SessionActivity::Idle => {}
+                SessionActivity::Turn(_) | SessionActivity::TurnFinishing => {
+                    return Ok(WitResult::Err(
+                        "当前已有进行中的 ACP 轮次，请等待结束或使用 steer".into(),
+                    ));
+                }
+                SessionActivity::Compacting => {
+                    return Ok(WitResult::Err(
+                        "当前正在执行会话压缩，请等待压缩完成后再发送消息".into(),
+                    ));
+                }
+                SessionActivity::Rewinding => {
+                    return Ok(WitResult::Err(
+                        "当前正在执行会话回退，请等待完成后再发送消息".into(),
+                    ));
+                }
             }
-            *active = Some(ActiveTurnState {
+            *act = SessionActivity::Turn(ActiveTurnState {
                 turn_id: turn_id.clone(),
                 interrupted: false,
                 force_killed: false,
                 in_flight_prompts: 1,
+                pending_error: None,
+                any_interrupted: false,
             });
             self.core.busy.store(true, Ordering::SeqCst);
         }
 
         let rollback_turn = || {
-            let mut active = self
+            let mut act = self
                 .core
-                .active_turn
+                .activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if active.as_ref().is_some_and(|cur| cur.turn_id == turn_id) {
-                *active = None;
+            if matches!(&*act, SessionActivity::Turn(cur) if cur.turn_id == turn_id) {
+                *act = SessionActivity::Idle;
                 self.core.busy.store(false, Ordering::SeqCst);
             }
         };
@@ -1836,13 +1878,15 @@ impl AgentSessionResource for AcpWarmSession {
 
         // 若在等待 apply_session_* 期间已收到中断/关闭信号，直接收口并不再发送 session/prompt
         let pre_interrupted = {
-            let active = self
+            let act = self
                 .core
-                .active_turn
+                .activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            match active.as_ref() {
-                Some(cur) if cur.turn_id == turn_id => cur.interrupted || cur.force_killed,
+            match &*act {
+                SessionActivity::Turn(cur) if cur.turn_id == turn_id => {
+                    cur.interrupted || cur.force_killed
+                }
                 _ => true,
             }
         };
@@ -2008,14 +2052,14 @@ impl AgentSessionResource for AcpWarmSession {
         force: bool,
     ) -> zpf_sdk::Result<WitResult<(), String>> {
         {
-            let mut active = self
+            let mut act = self
                 .core
-                .active_turn
+                .activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if !turn_id.is_empty() {
-                match active.as_mut() {
-                    Some(cur) if cur.turn_id == turn_id => {
+                match &mut *act {
+                    SessionActivity::Turn(cur) if cur.turn_id == turn_id => {
                         cur.interrupted = true;
                         if force {
                             cur.force_killed = true;
@@ -2024,7 +2068,7 @@ impl AgentSessionResource for AcpWarmSession {
                     // 陈旧或不匹配的 turn_id 必须直接忽略，避免误撤回/误杀新轮次或空闲热会话
                     _ => return Ok(WitResult::Ok(())),
                 }
-            } else if let Some(cur) = active.as_mut() {
+            } else if let SessionActivity::Turn(cur) = &mut *act {
                 cur.interrupted = true;
                 if force {
                     cur.force_killed = true;

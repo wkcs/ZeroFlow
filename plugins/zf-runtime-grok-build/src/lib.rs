@@ -12,7 +12,7 @@ use zf_contracts::zeroflow_runtime::types::{
 use zf_runtime_kit::acp::{probe_acp_catalog_with_cwd, probe_acp_commands};
 use zf_runtime_kit::acp_modes::resolve_acp_permission_modes_with_fallback;
 use zf_runtime_kit::acp_v3::{AcpWarmConfig, AcpWarmSession};
-use zf_runtime_kit::acp_v3_native::{extract_grok_tool_diff, AcpDialectHooks};
+use zf_runtime_kit::acp_v3_native::{extract_grok_tool_diff, AcpCompactPolicy, AcpDialectHooks};
 use zf_runtime_kit::auth_probe::{
     inspect_json_credentials, lookup_env_override, resolve_env_home, JsonCredentialPresence,
 };
@@ -637,6 +637,7 @@ impl Adapter for GrokBuildRuntimeImpl {
                 ignore_usage_during_compaction: false,
                 prompt_steers: false,
                 compact_via_slash: true,
+                compact_policy: AcpCompactPolicy::Always,
                 compact_supports_instructions: false,
                 fork_rpc_method: Some("x.ai/session/fork"),
                 rewind_via_agy_fork_meta: false,

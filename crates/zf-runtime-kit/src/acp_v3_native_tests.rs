@@ -17,7 +17,7 @@ mod unix_tests {
     use zpf_sdk::InvokeOpts;
 
     use crate::acp_v3::{AcpWarmConfig, AcpWarmSession};
-    use crate::acp_v3_native::{extract_grok_tool_diff, AcpDialectHooks};
+    use crate::acp_v3_native::{extract_grok_tool_diff, AcpCompactPolicy, AcpDialectHooks};
 
     fn write_executable(path: &Path, content: &str) {
         std::fs::write(path, content).unwrap();
@@ -963,5 +963,637 @@ for line in sys.stdin:
             "未开启 extract_tool_diff 时 get_session_diff 必须返回 Err: {unsupported:?}"
         );
         let _ = plain_sess.close(InvokeOpts::default()).await.unwrap();
+    }
+
+    /// 7. 回归验证（Critical #1）：并发 `prompt_steers` 场景下，先到达的 prompt 错误或中断不会被后到的成功应答吞没。
+    #[tokio::test]
+    async fn acp_v3_prompt_steers_preserves_earlier_error_and_interrupt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("fake-acp-steer-outcome");
+        write_executable(
+            &fake,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {})
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "steer-out-1"}})
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if text in ("fail-first", "cancel-first"):
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "steer-out-1",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ready"}}
+                }
+            })
+            steer_msg = json.loads(sys.stdin.readline().strip())
+            steer_id = steer_msg["id"]
+            if text == "fail-first":
+                # 先返回主 prompt 错误，再返回 steer prompt 成功
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "primary boom"}})
+                send({"jsonrpc": "2.0", "id": steer_id, "result": {"stopReason": "end_turn"}})
+            else:
+                # 先返回主 prompt cancelled，再返回 steer prompt end_turn
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}})
+                send({"jsonrpc": "2.0", "id": steer_id, "result": {"stopReason": "end_turn"}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let dialect = AcpDialectHooks {
+            prompt_steers: true,
+            ..AcpDialectHooks::default()
+        };
+        let warm = AcpWarmSession::open(base_cfg(&fake, tmp.path(), dialect))
+            .await
+            .unwrap();
+        let session = AgentSession::local(warm);
+        let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+        // (A) 主 prompt 先失败、steer prompt 后成功 -> 必须以 TurnFailed("primary boom") 收口
+        let t1 = match session
+            .start_turn(mk_turn("fail-first"), InvokeOpts::default())
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+        let mut steered = false;
+        let mut err_msg = None;
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            match ev {
+                AgentEvent::TextDelta(_) if !steered => {
+                    let r = session
+                        .steer_turn(t1.clone(), "s1".into(), vec![], InvokeOpts::default())
+                        .await
+                        .unwrap();
+                    assert!(matches!(r, WitResult::Ok(())));
+                    steered = true;
+                }
+                AgentEvent::TurnFailed(f) if f.turn_id == t1 => {
+                    err_msg = f.error;
+                    break;
+                }
+                AgentEvent::TurnCompleted(c) if c.turn_id == t1 => {
+                    panic!("先到达的错误不得被后到达的成功应答吞没: {c:?}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(err_msg.as_deref(), Some("primary boom"));
+
+        // (B) 主 prompt 先 cancelled、steer prompt 后 end_turn -> 必须保留 interrupted=true
+        let t2 = match session
+            .start_turn(mk_turn("cancel-first"), InvokeOpts::default())
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+        let mut steered2 = false;
+        let mut saw_interrupted = false;
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            match ev {
+                AgentEvent::TextDelta(_) if !steered2 => {
+                    let r = session
+                        .steer_turn(t2.clone(), "s2".into(), vec![], InvokeOpts::default())
+                        .await
+                        .unwrap();
+                    assert!(matches!(r, WitResult::Ok(())));
+                    steered2 = true;
+                }
+                AgentEvent::TurnCompleted(c) if c.turn_id == t2 => {
+                    saw_interrupted = c.interrupted;
+                    break;
+                }
+                AgentEvent::TurnFailed(f) if f.turn_id == t2 => {
+                    panic!("预期 interrupted=true 的 TurnCompleted，实际 TurnFailed: {:?}", f.error);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_interrupted, "先到达的 interrupted 终态不得被后到的 end_turn 吞没");
+
+        let _ = session.close(InvokeOpts::default()).await.unwrap();
+    }
+
+    /// 8. 回归验证（Critical #2 & Important #5）：`compact` 进行期间与 `start_turn` / `rewind` / 并发 `compact` 严格互斥。
+    #[tokio::test]
+    async fn acp_v3_compact_blocks_concurrent_start_turn_and_rewind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("fake-acp-compact-mutex");
+        write_executable(
+            &fake,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {})
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "mutex-sess-1"}})
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if text == "/compact":
+            # 等待外部通过 session/fork 放行（零固定 sleep）
+            release = json.loads(sys.stdin.readline().strip())
+            send({"jsonrpc": "2.0", "id": release["id"], "result": {"sessionId": "release-fork"}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let dialect = AcpDialectHooks {
+            compact_policy: AcpCompactPolicy::Always,
+            fork_rpc_method: Some("session/fork"),
+            rewind_via_agy_fork_meta: true,
+            ..AcpDialectHooks::default()
+        };
+        let warm = AcpWarmSession::open(base_cfg(&fake, tmp.path(), dialect))
+            .await
+            .unwrap();
+        let session = std::sync::Arc::new(AgentSession::local(warm));
+        let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+        let sess_for_compact = std::sync::Arc::clone(&session);
+        let compact_task =
+            tokio::spawn(async move { sess_for_compact.compact(None, InvokeOpts::default()).await });
+
+        // 等待 CompactionStatus(Started) 确认 compact 已进入互斥态
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            if matches!(ev, AgentEvent::CompactionStatus(st) if st.phase == CompactionPhase::Started)
+            {
+                break;
+            }
+        }
+
+        // 压缩进行中：start_turn、rewind 与第二次 compact 均必须被拒绝
+        let turn_blocked = session
+            .start_turn(mk_turn("sneak"), InvokeOpts::default())
+            .await
+            .unwrap();
+        assert!(
+            matches!(turn_blocked, WitResult::Err(_)),
+            "压缩期间 start_turn 必须被互斥拒绝: {turn_blocked:?}"
+        );
+        let rewind_blocked = session
+            .rewind(
+                RewindRequest {
+                    action: RewindAction::Apply,
+                    checkpoint: Some(CheckpointRef {
+                        checkpoint_id: "t1".into(),
+                        turn_id: "t1".into(),
+                        user_message_id: None,
+                        fingerprint: Some("fp".into()),
+                        occurrence: Some(0),
+                        includes_files: false,
+                    }),
+                    revert_files: false,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(rewind_blocked, WitResult::Err(_)),
+            "压缩期间 rewind 必须被互斥拒绝: {rewind_blocked:?}"
+        );
+        let compact_blocked = session.compact(None, InvokeOpts::default()).await.unwrap();
+        assert!(
+            matches!(compact_blocked, WitResult::Err(_)),
+            "压缩期间重复 compact 必须被拒绝: {compact_blocked:?}"
+        );
+        assert!(session.health_check(InvokeOpts::default()).await.unwrap().busy);
+
+        // 触发服务端放行 /compact
+        let _ = session
+            .fork(
+                ForkRequest {
+                    at_checkpoint: None,
+                    ephemeral: false,
+                    model_override: None,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        let compact_done = compact_task.await.unwrap().unwrap();
+        assert!(matches!(compact_done, WitResult::Ok(())));
+        assert!(!session.health_check(InvokeOpts::default()).await.unwrap().busy);
+
+        // 压缩完成后 start_turn 恢复正常
+        let tid = match session
+            .start_turn(mk_turn("after-compact"), InvokeOpts::default())
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("压缩结束后 start_turn 应正常执行: {e}"),
+        };
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == tid) {
+                break;
+            }
+        }
+        let _ = session.close(InvokeOpts::default()).await.unwrap();
+    }
+
+    /// 9. 回归验证（Critical #3）：`AcpCompactPolicy` 严格执行 `Disabled` / `DefaultEnabledUnlessOmitted` / `DynamicCommandOnly`。
+    #[tokio::test]
+    async fn acp_v3_compact_policy_enforces_disabled_and_dynamic_degradation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("fake-acp-compact-policy");
+        write_executable(
+            &fake,
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+mode = os.environ.get("FAKE_CMD_MODE", "with_compact")
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {})
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        cmds = (
+            [{"name": "compact", "description": "Compact"}, {"name": "review", "description": "Review"}]
+            if mode == "with_compact"
+            else [{"name": "review", "description": "Review"}]
+        )
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "cp-sess-1",
+                "update": {"sessionUpdate": "available_commands_update", "availableCommands": cmds}
+            }
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "cp-sess-1"}})
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if text == "drop-compact":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "cp-sess-1",
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [{"name": "review", "description": "Review"}]
+                    }
+                }
+            })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        // (A) Disabled（OpenCode 3A / DSH 3A）：即使服务端广播含 compact 的命令表，compact() 仍必返 Err
+        let mut disabled_cfg = base_cfg(
+            &fake,
+            tmp.path(),
+            AcpDialectHooks {
+                compact_policy: AcpCompactPolicy::Disabled,
+                ..AcpDialectHooks::default()
+            },
+        );
+        disabled_cfg
+            .env
+            .push(("FAKE_CMD_MODE".into(), "with_compact".into()));
+        let disabled_sess = AgentSession::local(AcpWarmSession::open(disabled_cfg).await.unwrap());
+        let res = disabled_sess.compact(None, InvokeOpts::default()).await.unwrap();
+        assert!(
+            matches!(res, WitResult::Err(_)),
+            "Disabled 策略严禁被服务端 compact 命令广播绕过: {res:?}"
+        );
+        let _ = disabled_sess.close(InvokeOpts::default()).await.unwrap();
+
+        // (B) DefaultEnabledUnlessOmitted（Agy）：收到不含 compact 的非空命令表后 compact() 必返 Err
+        let mut agy_cfg = base_cfg(
+            &fake,
+            tmp.path(),
+            AcpDialectHooks {
+                compact_policy: AcpCompactPolicy::DefaultEnabledUnlessOmitted {
+                    initial_enabled: true,
+                },
+                compact_supports_instructions: true,
+                ..AcpDialectHooks::default()
+            },
+        );
+        agy_cfg
+            .env
+            .push(("FAKE_CMD_MODE".into(), "without_compact".into()));
+        let agy_sess = AgentSession::local(AcpWarmSession::open(agy_cfg).await.unwrap());
+        let agy_res = agy_sess.compact(None, InvokeOpts::default()).await.unwrap();
+        assert!(
+            matches!(agy_res, WitResult::Err(_)),
+            "Agy 收到不含 compact 的非空命令表后 compact() 必须降级返回 Err: {agy_res:?}"
+        );
+        let _ = agy_sess.close(InvokeOpts::default()).await.unwrap();
+
+        // (C) DynamicCommandOnly（Qoder）：先有 compact 允许执行，后续命令表移除 compact 后实时拒绝
+        let mut qoder_cfg = base_cfg(
+            &fake,
+            tmp.path(),
+            AcpDialectHooks {
+                compact_policy: AcpCompactPolicy::DynamicCommandOnly {
+                    initial_enabled: false,
+                },
+                ..AcpDialectHooks::default()
+            },
+        );
+        qoder_cfg
+            .env
+            .push(("FAKE_CMD_MODE".into(), "with_compact".into()));
+        let qoder_sess = AgentSession::local(AcpWarmSession::open(qoder_cfg).await.unwrap());
+        let mut qrx = qoder_sess.events(InvokeOpts::default()).await.unwrap();
+        let ok1 = qoder_sess.compact(None, InvokeOpts::default()).await.unwrap();
+        assert!(matches!(ok1, WitResult::Ok(())), "收到含 compact 命令表后应允许压缩");
+        let tid = match qoder_sess
+            .start_turn(mk_turn("drop-compact"), InvokeOpts::default())
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), qrx.recv())
+            .await
+            .unwrap()
+        {
+            if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == tid) {
+                break;
+            }
+        }
+        let rej2 = qoder_sess.compact(None, InvokeOpts::default()).await.unwrap();
+        assert!(
+            matches!(rej2, WitResult::Err(_)),
+            "后续命令表移除 compact 后必须实时拒绝: {rej2:?}"
+        );
+        let _ = qoder_sess.close(InvokeOpts::default()).await.unwrap();
+    }
+
+    /// 10. 回归验证（Important #4 & #5）：非 `usage_update` 不误扫顶层 `size`/`used`；
+    /// `rewind` 拦截忙态并裁切指纹计数与清空 `diff_accumulator`。
+    #[tokio::test]
+    async fn acp_v3_rewind_truncates_fingerprints_clears_diff_and_rejects_busy_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("fake-acp-rewind-state");
+        write_executable(
+            &fake,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {})
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "rw-sess-1"}})
+    elif method == "session/fork":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "rw-sess-2"}})
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if text == "with-diff-and-tool-size":
+            # 模拟先缓存 128k 窗口，随后 tool_call_update 携带无关顶层 size=4096 与 _meta.totalTokens
+            send({"jsonrpc": "2.0", "method": "x.ai/models/update", "params": {"contextWindow": 128000}})
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "rw-sess-1",
+                    "_meta": {"totalTokens": 9000},
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-rw",
+                        "name": "Edit",
+                        "kind": "edit",
+                        "status": "completed",
+                        "size": 4096,
+                        "used": 77,
+                        "content": [{"type": "diff", "path": "a.rs", "oldText": None, "newText": "fn a(){}\n"}]
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        elif text == "hold-turn":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "rw-sess-1",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "holding"}}
+                }
+            })
+            for cl in sys.stdin:
+                if json.loads(cl.strip()).get("method") == "session/cancel":
+                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}})
+                    break
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let dialect = AcpDialectHooks {
+            fork_rpc_method: Some("session/fork"),
+            rewind_via_agy_fork_meta: true,
+            extract_tool_diff: Some(extract_grok_tool_diff),
+            ..AcpDialectHooks::default()
+        };
+        let warm = AcpWarmSession::open(base_cfg(&fake, tmp.path(), dialect))
+            .await
+            .unwrap();
+        let session = AgentSession::local(warm);
+        let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+        let mut cps = Vec::new();
+        let mut saw_clean_usage = false;
+        for prompt in ["alpha", "alpha", "with-diff-and-tool-size"] {
+            let tid = match session
+                .start_turn(mk_turn(prompt), InvokeOpts::default())
+                .await
+                .unwrap()
+            {
+                WitResult::Ok(id) => id,
+                WitResult::Err(e) => panic!("{e}"),
+            };
+            while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+            {
+                match ev {
+                    AgentEvent::CheckpointRecorded(cp) => cps.push(cp),
+                    AgentEvent::ContextUsage(u) => {
+                        assert_eq!(u.used_tokens, 9000, "不得误扫 tool_call_update 顶层 used=77");
+                        assert_eq!(
+                            u.context_window, 128000,
+                            "不得误扫 tool_call_update 顶层 size=4096 污染窗口"
+                        );
+                        saw_clean_usage = true;
+                    }
+                    AgentEvent::TurnCompleted(done) if done.turn_id == tid => break,
+                    AgentEvent::TurnFailed(f) => panic!("{:?}", f.error),
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_clean_usage);
+        assert_eq!(cps[0].occurrence, Some(0));
+        assert_eq!(cps[1].occurrence, Some(1));
+        assert!(matches!(
+            session.get_session_diff(InvokeOpts::default()).await.unwrap(),
+            WitResult::Ok(Some(_))
+        ));
+
+        // 活跃轮次运行中调用 rewind 必须返回 Err
+        let hold_tid = match session
+            .start_turn(mk_turn("hold-turn"), InvokeOpts::default())
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            if matches!(ev, AgentEvent::TextDelta(c) if c.turn_id == hold_tid) {
+                break;
+            }
+        }
+        let busy_rewind = session
+            .rewind(
+                RewindRequest {
+                    action: RewindAction::Apply,
+                    checkpoint: Some(cps[1].clone()),
+                    revert_files: false,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(busy_rewind, WitResult::Err(_)),
+            "活跃轮次运行中 rewind 必须返回 Err: {busy_rewind:?}"
+        );
+        let _ = session
+            .interrupt_turn(hold_tid.clone(), false, InvokeOpts::default())
+            .await
+            .unwrap();
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == hold_tid) {
+                break;
+            }
+        }
+
+        // 空闲态回退至第 2 轮（cp[1]）：必须清空 diff 缓存并裁切指纹计数
+        let rew = session
+            .rewind(
+                RewindRequest {
+                    action: RewindAction::Apply,
+                    checkpoint: Some(cps[1].clone()),
+                    revert_files: false,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(rew, WitResult::Ok(_)));
+        assert!(
+            matches!(
+                session.get_session_diff(InvokeOpts::default()).await.unwrap(),
+                WitResult::Ok(None)
+            ),
+            "回退成功后必须清空 diff_accumulator 缓存"
+        );
+
+        // 回退后再发相同 "alpha"，其 occurrence 必须为 1（而非 2）
+        let tid_after = match session
+            .start_turn(mk_turn("alpha"), InvokeOpts::default())
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+        let mut new_cp = None;
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            match ev {
+                AgentEvent::CheckpointRecorded(cp) if cp.turn_id == tid_after => new_cp = Some(cp),
+                AgentEvent::TurnCompleted(done) if done.turn_id == tid_after => break,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            new_cp.unwrap().occurrence,
+            Some(1),
+            "回退裁切后重发 alpha 的 occurrence 必须归位为 1"
+        );
+        let _ = session.close(InvokeOpts::default()).await.unwrap();
     }
 }

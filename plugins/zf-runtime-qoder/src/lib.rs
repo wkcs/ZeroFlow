@@ -1,7 +1,9 @@
 //! Qoder CLI Runtime 适配器（`qodercli --acp` v3 长驻热会话 + 受管 `QODER_CONFIG_DIR` Overlay）。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
@@ -12,7 +14,7 @@ use zf_contracts::zeroflow_runtime::types::{
 use zf_runtime_kit::acp::{probe_acp_catalog_with_cwd, probe_acp_commands};
 use zf_runtime_kit::acp_modes::resolve_acp_permission_modes_with_fallback;
 use zf_runtime_kit::acp_v3::{AcpWarmConfig, AcpWarmSession};
-use zf_runtime_kit::acp_v3_native::{has_compact_slash_command, AcpDialectHooks};
+use zf_runtime_kit::acp_v3_native::{has_compact_slash_command, AcpCompactPolicy, AcpDialectHooks};
 use zf_runtime_kit::auth_probe::{
     inspect_json_credentials, lookup_env_override, resolve_env_home, JsonCredentialPresence,
 };
@@ -26,6 +28,33 @@ use zpf_sdk::prelude::*;
 /// Qoder CLI 候选可执行文件名（兼容国际版 `qodercli` 与国内版 `qoderclicn`）。
 const QODER_BIN_CANDIDATES: &[&str] = &["qodercli", "qoderclicn"];
 const QODER_YOLO_MODE: &str = "yolo";
+
+type BinaryMetaKey = (PathBuf, Option<(u64, Option<SystemTime>)>);
+
+fn binary_meta_key(bin: &Path) -> BinaryMetaKey {
+    let meta = std::fs::metadata(bin)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    (bin.to_path_buf(), meta)
+}
+
+fn qoder_probed_compact_cache() -> &'static Mutex<HashMap<BinaryMetaKey, bool>> {
+    static CACHE: OnceLock<Mutex<HashMap<BinaryMetaKey, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_qoder_probed_compact(bin: &Path, enabled: bool) {
+    if let Ok(mut map) = qoder_probed_compact_cache().lock() {
+        map.insert(binary_meta_key(bin), enabled);
+    }
+}
+
+fn lookup_qoder_probed_compact(bin: &Path) -> Option<bool> {
+    qoder_probed_compact_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&binary_meta_key(bin)).copied())
+}
 
 /// 基于用户主目录生成 Qoder CLI 的额外搜索目录。
 /// Windows 官方安装器采用嵌套布局：`~/.qoder/bin/qodercli/qodercli.exe`（`qodercli` 是目录），
@@ -439,6 +468,7 @@ impl Adapter for QoderRuntimeImpl {
                 None => (Vec::new(), false, Vec::new(), None, false, Vec::new()),
             };
             let supports_compact = has_compact_slash_command(&acp_cmds);
+            record_qoder_probed_compact(b, supports_compact);
             let local_cmds = scan_qoder_local_commands(None, &env, is_cn);
             (
                 models,
@@ -531,6 +561,7 @@ impl Adapter for QoderRuntimeImpl {
             .then(|| QODER_YOLO_MODE.to_string());
         let model = (!spec.model.trim().is_empty() && spec.model != "default")
             .then(|| spec.model.clone());
+        let initial_compact = lookup_qoder_probed_compact(&binary).unwrap_or(false);
         let cfg = AcpWarmConfig {
             binary,
             args,
@@ -563,6 +594,9 @@ impl Adapter for QoderRuntimeImpl {
             effort_requires_restart_if_unsupported_live: false,
             resource_guard: Some(Box::new(prepared)),
             dialect: AcpDialectHooks {
+                compact_policy: AcpCompactPolicy::DynamicCommandOnly {
+                    initial_enabled: initial_compact,
+                },
                 fork_rpc_method: Some("session/fork"),
                 ..AcpDialectHooks::default()
             },

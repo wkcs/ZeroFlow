@@ -21,7 +21,7 @@ use zf_runtime_kit::acp_v3::{
     compose_turn_prompt, pump_event_receiver_to_typed_sender, AcpWarmConfig, AcpWarmSession,
     EventHub,
 };
-use zf_runtime_kit::acp_v3_native::AcpDialectHooks;
+use zf_runtime_kit::acp_v3_native::{AcpCompactPolicy, AcpDialectHooks};
 use zf_runtime_kit::probe_cache::{fingerprint_binary, ProbeCacheStore};
 use zf_runtime_kit::proc::{configure_isolated_command, kill_process_tree, SemVer};
 use zpf_codec::WitResult;
@@ -331,6 +331,7 @@ pub async fn open_opencode_session(
             effort_requires_restart_if_unsupported_live: false,
             resource_guard: Some(Box::new(prepared)),
             dialect: AcpDialectHooks {
+                compact_policy: AcpCompactPolicy::Disabled,
                 fork_rpc_method: Some("session/fork"),
                 ..AcpDialectHooks::default()
             },

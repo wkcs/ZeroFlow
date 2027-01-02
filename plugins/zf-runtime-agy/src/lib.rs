@@ -1,7 +1,9 @@
 //! Google Antigravity (`agy`) CLI Runtime 适配器（`agy acp` v3 长驻热会话 + `--gemini-dir` 受管 Overlay Hooks + 原生 MCP / Skill 目录）。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Map, Value};
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
@@ -14,7 +16,7 @@ use zf_contracts::zeroflow_runtime::types::{
 use zf_runtime_kit::acp::{probe_acp_catalog_with_cwd, probe_acp_commands};
 use zf_runtime_kit::acp_modes::resolve_acp_permission_modes_with_fallback;
 use zf_runtime_kit::acp_v3::{AcpWarmConfig, AcpWarmSession};
-use zf_runtime_kit::acp_v3_native::{has_compact_slash_command, AcpDialectHooks};
+use zf_runtime_kit::acp_v3_native::{has_compact_slash_command, AcpCompactPolicy, AcpDialectHooks};
 use zf_runtime_kit::auth_probe::{
     inspect_json_credentials, lookup_env_override, resolve_env_home, JsonCredentialPresence,
 };
@@ -29,6 +31,33 @@ use zpf_sdk::prelude::*;
 
 const AGY_BIN_CANDIDATES: &[&str] = &["agy"];
 const AGY_SKIP_PERMISSIONS_MODE: &str = "dangerously-skip-permissions";
+
+type BinaryMetaKey = (PathBuf, Option<(u64, Option<SystemTime>)>);
+
+fn binary_meta_key(bin: &Path) -> BinaryMetaKey {
+    let meta = std::fs::metadata(bin)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    (bin.to_path_buf(), meta)
+}
+
+fn agy_probed_compact_cache() -> &'static Mutex<HashMap<BinaryMetaKey, bool>> {
+    static CACHE: OnceLock<Mutex<HashMap<BinaryMetaKey, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_agy_probed_compact(bin: &Path, enabled: bool) {
+    if let Ok(mut map) = agy_probed_compact_cache().lock() {
+        map.insert(binary_meta_key(bin), enabled);
+    }
+}
+
+fn lookup_agy_probed_compact(bin: &Path) -> Option<bool> {
+    agy_probed_compact_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&binary_meta_key(bin)).copied())
+}
 
 fn agy_extra_bin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -587,6 +616,7 @@ impl Adapter for AgyRuntimeImpl {
             } else {
                 has_compact_slash_command(&cmds)
             };
+            record_agy_probed_compact(b, supports_compact);
             let final_models = if !cli_models.is_empty() {
                 cli_models
             } else {
@@ -685,6 +715,7 @@ impl Adapter for AgyRuntimeImpl {
         .then(|| AGY_SKIP_PERMISSIONS_MODE.to_string());
         let model = (!spec.model.trim().is_empty() && spec.model != "default")
             .then(|| spec.model.clone());
+        let initial_compact = lookup_agy_probed_compact(&binary).unwrap_or(true);
         let cfg = AcpWarmConfig {
             binary,
             args,
@@ -719,7 +750,10 @@ impl Adapter for AgyRuntimeImpl {
             dialect: AcpDialectHooks {
                 ignore_usage_during_compaction: true,
                 prompt_steers: true,
-                compact_via_slash: true,
+                compact_via_slash: initial_compact,
+                compact_policy: AcpCompactPolicy::DefaultEnabledUnlessOmitted {
+                    initial_enabled: initial_compact,
+                },
                 compact_supports_instructions: true,
                 fork_rpc_method: Some("session/fork"),
                 rewind_via_agy_fork_meta: true,
@@ -1260,6 +1294,11 @@ for line in sys.stdin:
             WitResult::Ok(s) => s,
             WitResult::Err(e) => panic!("{e}"),
         };
+        let compact_rejected = sess.compact(None, InvokeOpts::default()).await.unwrap();
+        assert!(
+            matches!(compact_rejected, WitResult::Err(_)),
+            "Agy 收到不含 compact 的非空命令表后 compact() 必返 Err: {compact_rejected:?}"
+        );
         let mut rx = sess.events(InvokeOpts::default()).await.unwrap();
         let tid = match sess
             .start_turn(
