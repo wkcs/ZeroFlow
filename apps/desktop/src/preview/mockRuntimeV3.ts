@@ -29,7 +29,11 @@ import type {
   TurnDiffRecord,
   WorkspaceRecord,
 } from "../types";
-import { resolveMockChatRuntimeId, V3_DEMO_PLAIN_FLOW_ID } from "./mockRuntimeV3Fixtures";
+import {
+  enrichMockRuntimesV3,
+  resolveMockChatRuntimeId,
+  V3_DEMO_PLAIN_FLOW_ID,
+} from "./mockRuntimeV3Fixtures";
 
 export interface MockRuntimeV3StateStore {
   flows: FlowRecord[];
@@ -246,6 +250,10 @@ export function createMockRuntimeV3Ops(
 ) {
   const flowStates = new Map<string, FlowV3MutableState>();
 
+  function stateKey(flowId: string, runtimeId: string): string {
+    return `${flowId}::${runtimeId}`;
+  }
+
   function getOrInitFlowState(flowId: string): {
     entry: FlowV3MutableState;
     flow: FlowRecord | undefined;
@@ -253,7 +261,8 @@ export function createMockRuntimeV3Ops(
     caps: RuntimeCapability | undefined;
   } {
     const { flow, runtimeId, caps } = resolveFlowActiveRuntime(state, flowId);
-    let entry = flowStates.get(flowId);
+    const key = stateKey(flowId, runtimeId);
+    let entry = flowStates.get(key);
     if (!entry) {
       const existingSid =
         flow?.orchestrator_session_id?.trim() ||
@@ -268,7 +277,7 @@ export function createMockRuntimeV3Ops(
         turnDiffs: caps?.supports_turn_diff ? buildInitialTurnDiffs(flowId, runtimeId) : [],
         nativeFollowupQueue: [],
       };
-      flowStates.set(flowId, entry);
+      flowStates.set(key, entry);
     }
     return { entry, flow, runtimeId, caps };
   }
@@ -504,10 +513,14 @@ export function createMockRuntimeV3Ops(
       };
     }
 
+    if (action === "commit" && !entry.stagedRewind) {
+      throw new Error("当前会话不存在已暂存的回退状态");
+    }
+
     const effectiveTargetId =
-      action === "commit" ? (entry.stagedRewind?.target_transcript_id ?? targetTranscriptId) : targetTranscriptId;
+      action === "commit" ? entry.stagedRewind!.target_transcript_id : targetTranscriptId;
     const effectiveRevertFiles =
-      action === "commit" ? Boolean(entry.stagedRewind?.revert_files) : revertFiles;
+      action === "commit" ? entry.stagedRewind!.revert_files : revertFiles;
 
     const prior = state.transcripts
       .filter((t) => t.flow_id === flowId && t.channel === "orchestrator" && t.id < effectiveTargetId)
@@ -644,8 +657,8 @@ export function createMockRuntimeV3Ops(
       });
     }
 
-    const srcV3 = flowStates.get(flowId);
-    flowStates.set(newFlowId, {
+    const srcV3 = flowStates.get(stateKey(flowId, runtimeId));
+    flowStates.set(stateKey(newFlowId, runtimeId), {
       vendorSessionId: newVendorSid,
       contextUsage: srcV3?.contextUsage ? { ...srcV3.contextUsage } : buildInitialContextUsage(runtimeId),
       autoCompactionEnabled: srcV3?.autoCompactionEnabled ?? null,
@@ -745,58 +758,218 @@ export function createMockRuntimeV3Ops(
   };
 }
 
-/** 处理浏览器预览态远端主机的 Phase 3A 原生 RPC（保持 `mockHostBackend.ts` 低于行数上限）。 */
-export function handleMockRemoteRuntimeV3Rpc(
-  hostName: string,
-  defaultRuntimeId: string,
-  method: string,
-  params: Record<string, unknown>
-): unknown | undefined {
-  const flowId = String(params.flow_id ?? "");
-  switch (method) {
-    case "get_flow_runtime_v3_state":
-      return {
-        flow_id: flowId,
-        active_runtime_id: defaultRuntimeId,
-        vendor_session_id: `remote-${defaultRuntimeId}-${flowId}`,
-        has_native_session: Boolean(flowId),
-        context_usage: buildInitialContextUsage(defaultRuntimeId),
-        auto_compaction_enabled: defaultRuntimeId === "pi" ? true : null,
-        queue_modes: { steering_mode: null, followup_mode: null },
-        staged_rewind: null,
-        checkpoint_ids_by_transcript: {},
-        checkpoints_by_transcript: {},
-      } satisfies FlowRuntimeV3State;
-    case "compact_orchestrator_session":
-    case "set_orchestrator_auto_compaction":
-    case "enqueue_native_followup":
-    case "configure_native_queue":
-      return null;
-    case "rewind_orchestrator_turn_v3":
-      return {
-        flow_id: flowId,
-        action: String(params.action ?? "apply"),
-        target_transcript_id: Number(params.target_transcript_id ?? 0),
-        deleted_transcript_count: 0,
-        deleted_turn_diff_count: 0,
-        new_session_id: null,
-        files_reverted: Boolean(params.revert_files),
-        staged: params.action === "stage",
-        reverted_files: [],
-        summary: `远端主机「${hostName}」已完成回退仿真`,
-        staged_rewind: null,
-      } satisfies RewindOrchestratorOutcome;
-    case "ask_side_question":
-      return {
-        flow_id: flowId,
-        runtime_id: defaultRuntimeId,
-        route: defaultRuntimeId === "claude-code" ? "native" : "ephemeral-fork",
-        answer: `远端主机「${hostName}」支线只读回复：针对「${String(params.question ?? "").trim()}」，当前主会话未受影响。`,
-        model_id: null,
-      } satisfies SideQuestionOutcome;
-    case "get_session_turn_diffs":
-      return buildInitialTurnDiffs(flowId, defaultRuntimeId);
-    default:
-      return undefined;
+export interface MockRemoteRuntimeV3FixtureRef {
+  workspaces: WorkspaceRecord[];
+  runtimes: Array<{ runtime_id: string; scan: RuntimeInfo | null }>;
+  flows?: FlowRecord[];
+  flowTranscripts?: Record<string, TranscriptItemRecord[]>;
+}
+
+const REMOTE_RUNTIME_CATALOG_SEED: RuntimeInfo[] = enrichMockRuntimesV3(
+  (["claude-code", "codex", "opencode", "agy", "grok-build", "qoder", "pi", "codebuddy", "dsh"] as const).map(
+    (id) => ({
+      id,
+      display_name: id,
+      cli_version: "1.0.0",
+      binary_path: `/usr/local/bin/${id}`,
+      online: true,
+      authenticated: true,
+      account_label: null,
+      status_message: "已就绪",
+      capabilities: {
+        transport: id === "codex" ? "app-server" : id === "claude-code" || id === "pi" || id === "codebuddy" ? "native-stream" : "acp",
+        supports_resume: true,
+        supports_followup: true,
+        supports_mcp: true,
+        supports_tool_policy: true,
+        supports_reasoning_effort: true,
+        supports_compact: false,
+        skill_delivery: "native-roots",
+        instructions_each_start: false,
+        hooks: {
+          pre_tool_use: true,
+          post_tool_use: true,
+          session_start: true,
+          pre_compact: false,
+        },
+      },
+      models: [],
+    })
+  )
+);
+
+interface RemoteHostV3Context {
+  state: MockRuntimeV3StateStore;
+  attachments: Map<string, ChatAttachmentPreview>;
+  ops: ReturnType<typeof createMockRuntimeV3Ops>;
+}
+
+const remoteHostV3Contexts = new Map<string, RemoteHostV3Context>();
+
+function buildRemoteRuntimeInfos(fixture: MockRemoteRuntimeV3FixtureRef): RuntimeInfo[] {
+  const byId = new Map<string, RuntimeInfo>(
+    REMOTE_RUNTIME_CATALOG_SEED.map((rt) => [rt.id, rt])
+  );
+  const hostScans = fixture.runtimes
+    .map((r) => r.scan)
+    .filter((s): s is RuntimeInfo => s !== null);
+  for (const enriched of enrichMockRuntimesV3(hostScans)) {
+    byId.set(enriched.id, enriched);
   }
+  return [...byId.values()];
+}
+
+function getOrCreateRemoteV3Context(
+  hostId: string,
+  fixture: MockRemoteRuntimeV3FixtureRef,
+  emitEvent: (event: string, payload: unknown) => void
+): RemoteHostV3Context {
+  if (!fixture.flows) fixture.flows = [];
+  if (!fixture.flowTranscripts) fixture.flowTranscripts = {};
+  let ctx = remoteHostV3Contexts.get(hostId);
+  if (!ctx) {
+    const state: MockRuntimeV3StateStore = {
+      flows: fixture.flows,
+      workspaces: fixture.workspaces,
+      transcripts: [],
+      runtimes: buildRemoteRuntimeInfos(fixture),
+    };
+    const attachments = new Map<string, ChatAttachmentPreview>();
+    ctx = {
+      state,
+      attachments,
+      ops: createMockRuntimeV3Ops(state, attachments, emitEvent),
+    };
+    remoteHostV3Contexts.set(hostId, ctx);
+  }
+  // 同步当前远端主机的最新 flows / workspaces / runtimes 与展开后的 transcripts
+  ctx.state.flows = fixture.flows;
+  ctx.state.workspaces = fixture.workspaces;
+  ctx.state.runtimes = buildRemoteRuntimeInfos(fixture);
+  const flatTranscripts: TranscriptItemRecord[] = [];
+  for (const items of Object.values(fixture.flowTranscripts)) {
+    flatTranscripts.push(...items);
+  }
+  ctx.state.transcripts = flatTranscripts;
+  return ctx;
+}
+
+function syncTranscriptsBackToFixture(
+  fixture: MockRemoteRuntimeV3FixtureRef,
+  transcripts: TranscriptItemRecord[]
+): void {
+  const grouped: Record<string, TranscriptItemRecord[]> = {};
+  for (const flow of fixture.flows ?? []) {
+    grouped[flow.flow_id] = [];
+  }
+  for (const item of transcripts) {
+    if (!grouped[item.flow_id]) grouped[item.flow_id] = [];
+    grouped[item.flow_id].push(item);
+  }
+  fixture.flowTranscripts = grouped;
+}
+
+const REMOTE_RUNTIME_V3_METHODS = new Set([
+  "get_flow_runtime_v3_state",
+  "compact_orchestrator_session",
+  "set_orchestrator_auto_compaction",
+  "rewind_orchestrator_turn_v3",
+  "ask_side_question",
+  "enqueue_native_followup",
+  "configure_native_queue",
+  "get_session_turn_diffs",
+  "fork_orchestrator_turn",
+  "revert_orchestrator_turn",
+]);
+
+/**
+ * 处理浏览器预览态远端主机的 Phase 3A 原生 RPC（含 `fork_orchestrator_turn` 与 `revert_orchestrator_turn`）：
+ * 100% 复用 `createMockRuntimeV3Ops` 能力矩阵门控与状态机，严守 `mockHostBackend.ts` 行数上限。
+ */
+export function handleMockRemoteRuntimeV3Rpc(
+  hostId: string,
+  fixture: MockRemoteRuntimeV3FixtureRef,
+  method: string,
+  params: Record<string, unknown>,
+  emitEvent: (event: string, payload: unknown) => void = () => {}
+): Promise<unknown> | undefined {
+  if (!REMOTE_RUNTIME_V3_METHODS.has(method)) {
+    return undefined;
+  }
+  return (async () => {
+    const ctx = getOrCreateRemoteV3Context(hostId, fixture, emitEvent);
+    const flowId = String(params.flow_id ?? "");
+    const { ops } = ctx;
+    switch (method) {
+      case "get_flow_runtime_v3_state":
+        return ops.getFlowRuntimeV3State(flowId);
+      case "compact_orchestrator_session":
+        await ops.compactOrchestratorSession(
+          flowId,
+          typeof params.instructions === "string" ? params.instructions : null
+        );
+        return null;
+      case "set_orchestrator_auto_compaction":
+        await ops.setOrchestratorAutoCompaction(flowId, Boolean(params.enabled));
+        return null;
+      case "rewind_orchestrator_turn_v3": {
+        const res = await ops.rewindOrchestratorTurnV3(
+          flowId,
+          Number(params.target_transcript_id ?? params.transcript_item_id ?? 0),
+          Boolean(params.revert_files),
+          (typeof params.action === "string" ? params.action : "apply") as RewindAction
+        );
+        syncTranscriptsBackToFixture(fixture, ctx.state.transcripts);
+        return res;
+      }
+      case "revert_orchestrator_turn": {
+        const deleted = await ops.revertOrchestratorTurn(
+          String(params.workspace_id ?? ""),
+          flowId,
+          Number(params.transcript_item_id ?? 0)
+        );
+        syncTranscriptsBackToFixture(fixture, ctx.state.transcripts);
+        return deleted;
+      }
+      case "fork_orchestrator_turn": {
+        const forked = await ops.forkOrchestratorTurn(
+          String(params.workspace_id ?? ""),
+          flowId,
+          Number(params.transcript_item_id ?? 0),
+          typeof params.new_title === "string" ? params.new_title : null
+        );
+        syncTranscriptsBackToFixture(fixture, ctx.state.transcripts);
+        return forked;
+      }
+      case "ask_side_question":
+        return ops.askSideQuestion(
+          flowId,
+          String(params.question ?? ""),
+          Array.isArray(params.history) ? (params.history as SideQuestionTurn[]) : []
+        );
+      case "enqueue_native_followup":
+        await ops.enqueueNativeFollowup(
+          flowId,
+          String(params.message ?? ""),
+          Array.isArray(params.attachments) ? (params.attachments as ChatAttachmentUpload[]) : []
+        );
+        return null;
+      case "configure_native_queue":
+        await ops.configureNativeQueue(
+          flowId,
+          typeof params.steering_mode === "string"
+            ? (params.steering_mode as QueueDeliveryMode)
+            : null,
+          typeof params.followup_mode === "string"
+            ? (params.followup_mode as QueueDeliveryMode)
+            : null,
+          Boolean(params.clear)
+        );
+        return null;
+      case "get_session_turn_diffs":
+        return ops.getSessionTurnDiffs(flowId);
+      default:
+        return undefined;
+    }
+  })();
 }

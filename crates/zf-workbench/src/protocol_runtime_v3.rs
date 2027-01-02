@@ -1,7 +1,7 @@
 use super::*;
 
 use crate::service_runtime_v3::UpdateFlowRuntimeOptionsInput;
-use crate::service_runtime_v3_ops::{NativeFollowupAttachmentInput, SideQuestionTurnDto};
+use crate::service_runtime_v3_ops::SideQuestionTurnDto;
 
 fn default_rewind_action_apply() -> String {
     "apply".to_string()
@@ -209,11 +209,11 @@ pub(super) async fn dispatch_runtime_v3_rpc(
                 flow_id: String,
                 message: String,
                 #[serde(default)]
-                attachments: Vec<NativeFollowupAttachmentInput>,
+                attachments: Vec<ChatAttachmentInput>,
             }
             let p: P = parse_params(params)?;
             backend
-                .svc_enqueue_native_followup(&p.flow_id, &p.message, p.attachments)
+                .svc_enqueue_native_followup(&p.flow_id, &p.message, &p.attachments)
                 .await?;
             Ok(serde_json::Value::Null)
         }
@@ -1689,6 +1689,81 @@ mod tests {
         assert!(
             empty_followup.contains("不能同时为空"),
             "unexpected err: {empty_followup}"
+        );
+
+        // 3b. 安全边界回归：
+        // (a) 传入含任意磁盘路径 `path` 且缺 `data_base64` 的附件 JSON 必须被拒绝，绝不读取磁盘路径或写金库；
+        // (b) 对不支持原生跟进队列的运行时（claude-code）传合法 Base64 附件调用必须返回 Err 且金库 attachments/ 零残留；
+        // (c) fork_orchestrator_turn 省略 workspace_id 时参数解析正常并按 Flow 自动归属工作区（命中后续能力/会话校验而非缺参错）。
+        let path_injection_err = dispatch_rpc(
+            &backend,
+            "enqueue_native_followup",
+            serde_json::json!({
+                "flow_id": flow_id,
+                "message": "检查路径注入防护",
+                "attachments": [{
+                    "name": "passwd.txt",
+                    "mime": "text/plain",
+                    "path": "/etc/passwd"
+                }]
+            }),
+        )
+        .await
+        .expect_err("缺少 data_base64 且携带任意 path 的附件必须被拒绝");
+        assert!(
+            path_injection_err.contains("data_base64"),
+            "应提示缺少 data_base64，实际: {path_injection_err}"
+        );
+
+        let unsupported_att_err = dispatch_rpc(
+            &backend,
+            "enqueue_native_followup",
+            serde_json::json!({
+                "flow_id": flow_id,
+                "message": "带附件测试防孤儿落盘",
+                "attachments": [{
+                    "id": "att-orphan-guard",
+                    "name": "note.txt",
+                    "mime": "text/plain",
+                    "size": 5,
+                    "data_base64": "aGVsbG8="
+                }]
+            }),
+        )
+        .await
+        .expect_err("不支持原生跟进队列的运行时应拒绝并零落盘");
+        assert!(
+            unsupported_att_err.contains("不支持原生跟进消息队列"),
+            "unexpected err: {unsupported_att_err}"
+        );
+        let (eng, _) = backend.get_workspace_services(&_ws_id).await.unwrap();
+        let truth_att_dir = eng.vault().truth_flow_dir(&flow_id).join("attachments");
+        let mirror_att_dir = eng.vault().flow_dir(&flow_id).join("attachments");
+        assert!(
+            !truth_att_dir.exists()
+                || std::fs::read_dir(&truth_att_dir).unwrap().next().is_none(),
+            "校验拒绝后真值金库 attachments/ 不得残留孤儿文件"
+        );
+        assert!(
+            !mirror_att_dir.exists()
+                || std::fs::read_dir(&mirror_att_dir).unwrap().next().is_none(),
+            "校验拒绝后镜像金库 attachments/ 不得残留孤儿文件"
+        );
+
+        let fork_omit_ws_err = dispatch_rpc(
+            &backend,
+            "fork_orchestrator_turn",
+            serde_json::json!({
+                "flow_id": flow_id,
+                "transcript_item_id": human_rec.id,
+                "new_title": "省略工作区 ID 测试"
+            }),
+        )
+        .await
+        .expect_err("未加载真实 claude-code 进程时应进入运行时/能力分支而非参数缺失报错");
+        assert!(
+            !fork_omit_ws_err.contains("missing field `workspace_id`"),
+            "fork_orchestrator_turn 省略 workspace_id 时不得报缺参错误，实际: {fork_omit_ws_err}"
         );
 
         // 4. compact_orchestrator_session 与 set_orchestrator_auto_compaction 路由已注册（空 flow_id 触发边界校验而非未知 RPC）

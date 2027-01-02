@@ -7,6 +7,7 @@
  * - 预置 1 台已连接 SSH 主机（`ssh:prod-dev`，带可升级标记）与 1 台已连接配对主机（`pair:gpu-lab-01`）。
  */
 import { handleMockRemoteRuntimeV3Rpc } from "./mockRuntimeV3";
+import { enrichMockRuntimesV3 } from "./mockRuntimeV3Fixtures";
 import {
   HOST_ERROR_CODES,
   LOCAL_HOST_ID,
@@ -260,45 +261,47 @@ function makeMockRuntime(
     env: {},
     extra_args: [],
     last_scanned_at: nowIso(),
-    scan: {
-      id,
-      display_name: displayName,
-      cli_version: "1.4.2",
-      binary_path: `/usr/local/bin/${id}`,
-      online: true,
-      authenticated: true,
-      account_label: "dev@example.com",
-      status_message: "已就绪",
-      capabilities: {
-        transport: "native-stream",
-        supports_resume: true,
-        supports_followup: true,
-        supports_mcp: true,
-        supports_tool_policy: true,
-        supports_reasoning_effort: true,
-        supports_compact: true,
-        skill_delivery: "native-roots",
-        instructions_each_start: false,
-        hooks: {
-          pre_tool_use: true,
-          post_tool_use: true,
-          session_start: true,
-          pre_compact: false,
+    scan: enrichMockRuntimesV3([
+      {
+        id,
+        display_name: displayName,
+        cli_version: "1.4.2",
+        binary_path: `/usr/local/bin/${id}`,
+        online: true,
+        authenticated: true,
+        account_label: "dev@example.com",
+        status_message: "已就绪",
+        capabilities: {
+          transport: id === "codex" ? "app-server" : "native-stream",
+          supports_resume: true,
+          supports_followup: true,
+          supports_mcp: true,
+          supports_tool_policy: true,
+          supports_reasoning_effort: true,
+          supports_compact: true,
+          skill_delivery: "native-roots",
+          instructions_each_start: false,
+          hooks: {
+            pre_tool_use: true,
+            post_tool_use: true,
+            session_start: true,
+            pre_compact: false,
+          },
         },
+        models: [
+          {
+            id: modelId,
+            display_name: modelDisplayName,
+            context_window: 200000,
+            description: "默认主力模型",
+            is_default: true,
+            default_reasoning_effort: "medium",
+            supported_reasoning_efforts: ["low", "medium", "high"],
+          },
+        ],
+        slash_commands: [],
       },
-      models: [
-        {
-          id: modelId,
-          display_name: modelDisplayName,
-          context_window: 200000,
-          description: "默认主力模型",
-          is_default: true,
-          default_reasoning_effort: "medium",
-          supported_reasoning_efforts: ["low", "medium", "high"],
-        },
-      ],
-      slash_commands: [],
-    },
+    ])[0],
   };
 }
 
@@ -1831,11 +1834,8 @@ function handleRemoteRpc(
       return { ...fixture.remoteAccess };
     }
     default: {
-      const v3Res = handleMockRemoteRuntimeV3Rpc(
-        host.name,
-        fixture.runtimes[0]?.runtime_id ?? "codex",
-        method,
-        params
+      const v3Res = handleMockRemoteRuntimeV3Rpc(host.id, fixture, method, params, (event, payload) =>
+        emitMockHostEvent({ host_id: host.id, event, payload })
       );
       if (v3Res !== undefined) return v3Res;
       throw new Error(`预览模式暂未模拟远端 RPC 方法: \`${method}\` (${hostId})`);

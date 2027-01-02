@@ -39,7 +39,7 @@ use crate::execenv::resolve_runtime_capability;
 use crate::orchestrator::{
     build_plain_chat_system_prompt, parse_interaction_mode,
     sync_orchestrator_binding_active_runtime_from_transcript, AgentDeltaCallback, AgentStreamDelta,
-    OrchestratorError, OrchestratorService, TokenRevokeGuard,
+    ChatAttachmentInput, OrchestratorError, OrchestratorService, TokenRevokeGuard,
 };
 use crate::orchestrator_runtime_v3::extra_options_map_to_values;
 use crate::runtime_v3_bridge::{
@@ -2082,6 +2082,54 @@ impl OrchestratorService {
         }
     }
 
+    /// 内部共享：按 Workflow 物理锁规则获取原生跟进队列投递所需会话租约（仅在校验通过后返回）。
+    async fn acquire_native_followup_lease(
+        &self,
+        ctx: &ResolvedOrchestratorRuntime,
+    ) -> Result<SharedSessionLease, OrchestratorError> {
+        let flow_id = ctx.flow.flow_id.as_str();
+        if is_plain_chat_workflow_id(&ctx.flow.workflow_id) {
+            return self.ensure_live_orchestrator_session_shared(ctx).await;
+        }
+        let rt_id = ctx.runtime_id.as_str();
+        let pool_key = SessionPoolKey::new(flow_id, ORCH_SCOPE_KEY, rt_id);
+        let live_sess = if let Some((active_ref, active_rt)) =
+            self.active_runs.active_orchestrator_session(flow_id)
+        {
+            (active_rt == rt_id).then_some(active_ref.session)
+        } else {
+            None
+        };
+        let live_sess = match live_sess {
+            Some(s) => Some(s),
+            None => match self.warm_pool.live_session_for_key(&pool_key) {
+                Some((sess, generation)) => {
+                    let alive = matches!(
+                        tokio::time::timeout(
+                            WARM_HEALTH_TIMEOUT,
+                            sess.health_check(InvokeOpts::default()),
+                        )
+                        .await,
+                        Ok(Ok(health)) if health.alive
+                    );
+                    if alive {
+                        Some(sess)
+                    } else {
+                        let _ = self.warm_pool.evict_generation(&pool_key, generation).await;
+                        None
+                    }
+                }
+                None => None,
+            },
+        };
+        let sess = live_sess.ok_or_else(|| {
+            OrchestratorError::Runtime(
+                "工作流编排会话当前无存活热会话，拒绝冷态无锁投递原生跟进队列（请直接发送消息启动受物理锁保护的编排回合）".into(),
+            )
+        })?;
+        Ok(SharedSessionLease::borrowed(sess))
+    }
+
     /// 7. 向支持原生跟进队列的运行时投递跟进消息（如 Pi `follow_up` / 3B OpenCode `/inbox`）。
     /// 对 Workflow 编排会话仅允许命中已装备完整工作流物理锁的存活会话，绝不向缺物理锁的冷态暖启会话投递。
     pub async fn enqueue_native_followup(
@@ -2100,52 +2148,63 @@ impl OrchestratorService {
                 ctx.runtime_id
             )));
         }
-        let lease = if is_plain_chat_workflow_id(&ctx.flow.workflow_id) {
-            self.ensure_live_orchestrator_session_shared(&ctx).await?
-        } else {
-            let rt_id = ctx.runtime_id.as_str();
-            let pool_key = SessionPoolKey::new(flow_id, ORCH_SCOPE_KEY, rt_id);
-            let live_sess = if let Some((active_ref, active_rt)) =
-                self.active_runs.active_orchestrator_session(flow_id)
-            {
-                (active_rt == rt_id).then_some(active_ref.session)
-            } else {
-                None
-            };
-            let live_sess = match live_sess {
-                Some(s) => Some(s),
-                None => match self.warm_pool.live_session_for_key(&pool_key) {
-                    Some((sess, generation)) => {
-                        let alive = matches!(
-                            tokio::time::timeout(
-                                WARM_HEALTH_TIMEOUT,
-                                sess.health_check(InvokeOpts::default()),
-                            )
-                            .await,
-                            Ok(Ok(health)) if health.alive
-                        );
-                        if alive {
-                            Some(sess)
-                        } else {
-                            let _ = self.warm_pool.evict_generation(&pool_key, generation).await;
-                            None
-                        }
-                    }
-                    None => None,
-                },
-            };
-            let sess = live_sess.ok_or_else(|| {
-                OrchestratorError::Runtime(
-                    "工作流编排会话当前无存活热会话，拒绝冷态无锁投递原生跟进队列（请直接发送消息启动受物理锁保护的编排回合）".into(),
-                )
-            })?;
-            SharedSessionLease::borrowed(sess)
-        };
+        let lease = self.acquire_native_followup_lease(&ctx).await?;
         let rpc_res = tokio::time::timeout(
             NATIVE_SHORT_RPC_TIMEOUT,
             lease
                 .session
                 .enqueue_followup(message, attachments, InvokeOpts::default()),
+        )
+        .await;
+        lease.release().await;
+        match rpc_res {
+            Ok(Ok(WitResult::Ok(()))) => Ok(()),
+            Ok(Ok(WitResult::Err(err))) => Err(OrchestratorError::Runtime(err)),
+            Ok(Err(err)) => Err(OrchestratorError::Runtime(err.to_string())),
+            Err(_) => Err(OrchestratorError::Runtime("投递原生跟进队列超时".into())),
+        }
+    }
+
+    /// 7b. 面向 RPC / 桌面端上传附件的原生跟进队列入口：
+    /// 先完成能力位、会话可用性与 Base64 完整性预校验，确认满足后再通过 `persist_chat_attachments` 写入金库，
+    /// 彻底避免非法路径注入面与校验失败时的金库孤儿附件。
+    pub async fn enqueue_native_followup_with_uploads(
+        &self,
+        flow_id: &str,
+        message: &str,
+        attachments: &[ChatAttachmentInput],
+    ) -> Result<(), OrchestratorError> {
+        if message.trim().is_empty() && attachments.is_empty() {
+            return Err(OrchestratorError::Runtime("跟进消息内容与附件不能同时为空".into()));
+        }
+        for att in attachments {
+            if att.data_base64.trim().is_empty() {
+                return Err(OrchestratorError::Runtime(format!(
+                    "跟进附件 `{}` 缺少有效的 data_base64 内容（不支持直接传入本地磁盘路径）",
+                    att.name
+                )));
+            }
+        }
+        let ctx = self.resolve_orchestrator_runtime_context(flow_id)?;
+        if !ctx.capabilities.supports_native_followup_queue {
+            return Err(OrchestratorError::Runtime(format!(
+                "运行时 `{}` 不支持原生跟进消息队列",
+                ctx.runtime_id
+            )));
+        }
+        let lease = self.acquire_native_followup_lease(&ctx).await?;
+        let wit_attachments = match self.persist_chat_attachments(flow_id, attachments) {
+            Ok((_, runtime_atts, _)) => runtime_atts,
+            Err(err) => {
+                lease.release().await;
+                return Err(err);
+            }
+        };
+        let rpc_res = tokio::time::timeout(
+            NATIVE_SHORT_RPC_TIMEOUT,
+            lease
+                .session
+                .enqueue_followup(message.to_string(), wit_attachments, InvokeOpts::default()),
         )
         .await;
         lease.release().await;

@@ -2126,7 +2126,7 @@ async fn phase3a_native_v3_rpcs_local_and_remote_e2e() {
     use std::sync::Arc;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use zeroflow_desktop::state::HostHub;
-    use zf_store::{NewTranscriptItem, TurnDiffRecord};
+    use zf_store::TurnDiffRecord;
     use zf_workbench::protocol::{decode_wire_frame, encode_wire_frame, WireMessage};
     use zf_workbench::server::serve_io;
 
@@ -2361,18 +2361,6 @@ async fn phase3a_native_v3_rpcs_local_and_remote_e2e() {
             other => panic!("预期远端 get_flow_runtime_v3_state 成功，实际: {other:?}"),
         }
     }
-
-    let _extra = state.store.append_transcript_item(&NewTranscriptItem {
-        flow_id: &flow.flow_id,
-        channel: "orchestrator",
-        node_key: Some("_orchestrator"),
-        attempt: 1,
-        role: "system",
-        runtime_id: Some("stub"),
-        model_id: None,
-        content: "收尾检查",
-        metadata: serde_json::json!({}),
-    });
 
     let req_shutdown = encode_wire_frame(&WireMessage::Request {
         id: 303,

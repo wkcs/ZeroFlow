@@ -2,12 +2,14 @@ import { describe, expect, it } from "bun:test";
 import { mockBackend } from "../src/preview/mockBackend";
 import { localPreviewRpcDelegate } from "../src/preview/localPreviewRpc";
 import { mockHostBackend } from "../src/preview/mockHostBackend";
-import { V3_DEMO_PLAIN_FLOW_ID } from "../src/preview/mockRuntimeV3Fixtures";
+import { createMockRuntimeV3Ops } from "../src/preview/mockRuntimeV3";
+import { enrichMockRuntimesV3, V3_DEMO_PLAIN_FLOW_ID } from "../src/preview/mockRuntimeV3Fixtures";
 import type {
   FlowRecord,
   FlowRuntimeV3State,
   RewindOrchestratorOutcome,
   SideQuestionOutcome,
+  TranscriptItemRecord,
   TurnDiffRecord,
 } from "../src/types";
 
@@ -151,18 +153,202 @@ describe("Phase 3A 6-runtime mock capability matrix & RPC parity", () => {
       })
     ).rejects.toThrow("supports_fork=false");
 
-    // 5. Remote mock host supports Phase 3A RPC routing cleanly
+    // 5. Remote mock host enforces full Phase 3A capability gating + fork/revert parity
+    const remoteCodexFlow = (await mockHostBackend.hostRpc("ssh:prod-dev", "start_plain_chat", {
+      workspace_id: "ws-prod-api",
+      runtime_id: "codex",
+      model_id: "gpt-5-codex",
+    })) as FlowRecord;
     const remoteState = (await mockHostBackend.hostRpc(
       "ssh:prod-dev",
       "get_flow_runtime_v3_state",
-      { flow_id: "remote-flow-1" }
+      { flow_id: remoteCodexFlow.flow_id }
     )) as FlowRuntimeV3State;
-    expect(remoteState.flow_id).toBe("remote-flow-1");
+    expect(remoteState.flow_id).toBe(remoteCodexFlow.flow_id);
+    expect(remoteState.active_runtime_id).toBe("codex");
+
+    // Codex 远端拒绝 revert_files=true、带指令压缩、自动压缩开关、原生跟进队列与队列策略配置
+    await expect(
+      mockHostBackend.hostRpc("ssh:prod-dev", "rewind_orchestrator_turn_v3", {
+        flow_id: remoteCodexFlow.flow_id,
+        target_transcript_id: 10,
+        revert_files: true,
+        action: "apply",
+      })
+    ).rejects.toThrow("history-only");
+    await expect(
+      mockHostBackend.hostRpc("ssh:prod-dev", "compact_orchestrator_session", {
+        flow_id: remoteCodexFlow.flow_id,
+        instructions: "不允许带指令",
+      })
+    ).rejects.toThrow("不支持附带自定义指令");
+    await expect(
+      mockHostBackend.hostRpc("ssh:prod-dev", "set_orchestrator_auto_compaction", {
+        flow_id: remoteCodexFlow.flow_id,
+        enabled: true,
+      })
+    ).rejects.toThrow("不支持");
+    await expect(
+      mockHostBackend.hostRpc("ssh:prod-dev", "enqueue_native_followup", {
+        flow_id: remoteCodexFlow.flow_id,
+        message: "跟进",
+        attachments: [],
+      })
+    ).rejects.toThrow("不支持");
+    await expect(
+      mockHostBackend.hostRpc("ssh:prod-dev", "configure_native_queue", {
+        flow_id: remoteCodexFlow.flow_id,
+        steering_mode: "all",
+      })
+    ).rejects.toThrow("不支持");
+    await expect(
+      mockHostBackend.hostRpc("ssh:prod-dev", "ask_side_question", {
+        flow_id: remoteCodexFlow.flow_id,
+        question: "   ",
+      })
+    ).rejects.toThrow("不能为空");
+
+    // Codex 远端合法操作：ephemeral-fork /btw、TurnDiff、history-only rewind、revert 与 fork_orchestrator_turn
+    const remoteBtw = (await mockHostBackend.hostRpc("ssh:prod-dev", "ask_side_question", {
+      flow_id: remoteCodexFlow.flow_id,
+      question: "检查远端支线路由",
+      history: [],
+    })) as SideQuestionOutcome;
+    expect(remoteBtw.route).toBe("ephemeral-fork");
+    const remoteDiffs = (await mockHostBackend.hostRpc("ssh:prod-dev", "get_session_turn_diffs", {
+      flow_id: remoteCodexFlow.flow_id,
+    })) as TurnDiffRecord[];
+    expect(remoteDiffs.length).toBeGreaterThan(0);
+
+    const remoteForked = (await mockHostBackend.hostRpc("ssh:prod-dev", "fork_orchestrator_turn", {
+      workspace_id: "ws-prod-api",
+      flow_id: remoteCodexFlow.flow_id,
+      transcript_item_id: 0,
+      new_title: "远端分叉验证",
+    })) as FlowRecord;
+    expect(remoteForked.flow_id).not.toBe(remoteCodexFlow.flow_id);
+    expect(remoteForked.session_title).toBe("远端分叉验证");
+
     const remoteRewind = (await mockHostBackend.hostRpc(
       "ssh:prod-dev",
       "rewind_orchestrator_turn_v3",
-      { flow_id: "remote-flow-1", target_transcript_id: 10, revert_files: false, action: "apply" }
+      {
+        flow_id: remoteCodexFlow.flow_id,
+        target_transcript_id: 1,
+        revert_files: false,
+        action: "apply",
+      }
     )) as RewindOrchestratorOutcome;
     expect(remoteRewind.action).toBe("apply");
+    expect(remoteRewind.files_reverted).toBe(false);
+
+    const remoteRevertCount = (await mockHostBackend.hostRpc(
+      "ssh:prod-dev",
+      "revert_orchestrator_turn",
+      {
+        workspace_id: "ws-prod-api",
+        flow_id: remoteCodexFlow.flow_id,
+        transcript_item_id: 1,
+      }
+    )) as number;
+    expect(typeof remoteRevertCount).toBe("number");
+
+    // 远端 DSH 会话同样严格拒绝 rewind / fork / /btw
+    const remoteDshFlow = (await mockHostBackend.hostRpc("ssh:prod-dev", "start_plain_chat", {
+      workspace_id: "ws-prod-api",
+      runtime_id: "dsh",
+    })) as FlowRecord;
+    await expect(
+      mockHostBackend.hostRpc("ssh:prod-dev", "rewind_orchestrator_turn_v3", {
+        flow_id: remoteDshFlow.flow_id,
+        target_transcript_id: 1,
+        revert_files: false,
+        action: "apply",
+      })
+    ).rejects.toThrow("rewind=none");
+    await expect(
+      mockHostBackend.hostRpc("ssh:prod-dev", "fork_orchestrator_turn", {
+        workspace_id: "ws-prod-api",
+        flow_id: remoteDshFlow.flow_id,
+        transcript_item_id: 1,
+      })
+    ).rejects.toThrow("supports_fork=false");
+  });
+
+  it("isolates flowStates by flowId::runtimeId on runtime switch and rejects commit without stagedRewind", async () => {
+    const baseRuntimes = enrichMockRuntimesV3(await mockBackend.probeRuntimes()).map((rt) =>
+      rt.id === "claude-code"
+        ? {
+            ...rt,
+            capabilities: {
+              ...rt.capabilities,
+              supports_staged_rewind: true,
+            },
+          }
+        : rt
+    );
+    const flow: FlowRecord = {
+      flow_id: "flow-switch-iso",
+      workspace_id: "ws-iso",
+      workflow_id: "zeroflow:plain-chat",
+      workflow_name: "普通对话",
+      workflow_version: "0.0.1",
+      status: "running",
+      workflow_yaml: "id: zeroflow:plain-chat\n",
+      inputs_json: JSON.stringify({ runtime_id: "claude-code" }),
+      session_title: "切换隔离测试",
+      orchestrator_session_id: "sess-claude-iso",
+      active_node_key: null,
+      total_reworks: 0,
+      total_human_turns: 1,
+      created_at: "2027-01-01T00:00:00Z",
+      updated_at: "2027-01-01T00:00:00Z",
+    };
+    const transcripts: TranscriptItemRecord[] = [
+      {
+        id: 101,
+        flow_id: flow.flow_id,
+        channel: "orchestrator",
+        node_key: null,
+        attempt: 1,
+        role: "human",
+        runtime_id: "claude-code",
+        model_id: "sonnet",
+        content: "第一轮",
+        metadata_json: "{}",
+        created_at: "2027-01-01T00:00:01Z",
+      },
+    ];
+    const ops = createMockRuntimeV3Ops(
+      { flows: [flow], workspaces: [], transcripts, runtimes: baseRuntimes },
+      new Map(),
+      () => {}
+    );
+
+    // 1. commit 未经 stage 必须抛错拒绝且保留消息
+    await expect(
+      ops.rewindOrchestratorTurnV3(flow.flow_id, 101, false, "commit")
+    ).rejects.toThrow("不存在已暂存的回退状态");
+    expect(transcripts.length).toBe(1);
+
+    // 2. Claude 初始状态具有 auto_compact_window=165000；同会话切到 Codex 后不得沿用 Claude 状态
+    const claudeSnap = await ops.getFlowRuntimeV3State(flow.flow_id);
+    expect(claudeSnap.active_runtime_id).toBe("claude-code");
+    expect(claudeSnap.context_usage?.auto_compact_window).toBe(165_000);
+    expect((await ops.getSessionTurnDiffs(flow.flow_id)).length).toBe(0);
+
+    flow.inputs_json = JSON.stringify({ runtime_id: "codex" });
+    const codexSnap = await ops.getFlowRuntimeV3State(flow.flow_id);
+    expect(codexSnap.active_runtime_id).toBe("codex");
+    expect(codexSnap.context_usage?.auto_compact_window).toBeNull();
+    expect(codexSnap.context_usage?.context_window).toBe(400_000);
+    expect((await ops.getSessionTurnDiffs(flow.flow_id)).length).toBeGreaterThan(0);
+
+    // 3. 切到 DSH 后 context_usage 必须为 null（不得残留 Codex/Claude 水位）
+    flow.inputs_json = JSON.stringify({ runtime_id: "dsh" });
+    const dshSnap = await ops.getFlowRuntimeV3State(flow.flow_id);
+    expect(dshSnap.active_runtime_id).toBe("dsh");
+    expect(dshSnap.context_usage).toBeNull();
+    expect((await ops.getSessionTurnDiffs(flow.flow_id)).length).toBe(0);
   });
 });

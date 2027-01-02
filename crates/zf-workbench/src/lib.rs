@@ -41,9 +41,7 @@ pub use service_runtime_v3::{
     OptionDescriptorDto, OptionValueDto, PermissionModeDto, RuntimePermissionResolveDto,
     SubagentRunDto, UpdateFlowRuntimeOptionsInput,
 };
-pub use service_runtime_v3_ops::{
-    FileDiffEntryDto, NativeFollowupAttachmentInput, SideQuestionTurnDto, TurnDiffRecordDto,
-};
+pub use service_runtime_v3_ops::{FileDiffEntryDto, SideQuestionTurnDto, TurnDiffRecordDto};
 pub use zf_orchestrator::{
     FlowRuntimeV3State, QueueModesSnapshot, RewindOrchestratorOutcome, SideQuestionOutcome,
 };

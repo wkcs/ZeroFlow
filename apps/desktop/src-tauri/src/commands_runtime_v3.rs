@@ -3,8 +3,8 @@
 
 use tauri::State;
 use zf_workbench::{
-    FlowRuntimeV3State, NativeFollowupAttachmentInput, RewindOrchestratorOutcome,
-    SideQuestionOutcome, SideQuestionTurnDto, TurnDiffRecordDto,
+    ChatAttachmentInput, FlowRuntimeV3State, RewindOrchestratorOutcome, SideQuestionOutcome,
+    SideQuestionTurnDto, TurnDiffRecordDto,
 };
 
 use crate::commands::{resolve_remote_host_target, ModelOptionPreferenceDto};
@@ -160,13 +160,13 @@ pub async fn ask_side_question(
         .await
 }
 
-/// 向支持原生跟进消息队列的运行时投递跟进消息（支持 `host_id` 统一路由）。
+/// 向支持原生跟进消息队列的运行时投递跟进消息（仅接受受控 `ChatAttachmentInput`，支持 `host_id` 统一路由）。
 #[tauri::command]
 pub async fn enqueue_native_followup(
     hub: State<'_, HostHub>,
     flow_id: String,
     message: String,
-    attachments: Option<Vec<NativeFollowupAttachmentInput>>,
+    attachments: Option<Vec<ChatAttachmentInput>>,
     host_id: Option<String>,
 ) -> Result<(), String> {
     let atts = attachments.unwrap_or_default();
@@ -185,7 +185,7 @@ pub async fn enqueue_native_followup(
         return Ok(());
     }
     hub.local
-        .svc_enqueue_native_followup(&flow_id, &message, atts)
+        .svc_enqueue_native_followup(&flow_id, &message, &atts)
         .await
 }
 

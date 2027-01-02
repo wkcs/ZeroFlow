@@ -5229,7 +5229,7 @@ impl OrchestratorService {
         Ok(assistant_rec)
     }
 
-    fn persist_chat_attachments(
+    pub(crate) fn persist_chat_attachments(
         &self,
         flow_id: &str,
         attachments: &[ChatAttachmentInput],
