@@ -9,7 +9,8 @@ use crate::runtime_v3_store::{
     TurnDiffRecord,
 };
 use crate::store::{
-    NewTranscriptItem, RuntimeHandleEntry, SessionRuntimeBindingRecord, Store, StoreError,
+    HandoffReason, NewTranscriptItem, RuntimeHandleEntry, SessionRuntimeBindingRecord, Store,
+    StoreError,
 };
 
 #[test]
@@ -644,5 +645,122 @@ fn delete_session_runtime_binding_cleans_scope_turn_diffs() {
             .unwrap()
             .len(),
         1
+    );
+}
+
+#[test]
+fn stage_session_runtime_switch_preserves_existing_turn_diffs() {
+    let store = Store::open_in_memory().unwrap();
+    store.seed_flow_for_test("ws1", "f-switch");
+
+    let d1 = TurnDiffRecord {
+        flow_id: "f-switch".into(),
+        scope_key: "_orchestrator".into(),
+        turn_id: "turn-1".into(),
+        runtime_id: "codex".into(),
+        unified_diff: Some("diff-1".into()),
+        files_json: r#"[{"path":"src/lib.rs","status":"modified","additions":3,"deletions":1}]"#
+            .into(),
+        is_cumulative: false,
+        updated_at: "2027-01-01T00:00:01Z".into(),
+    };
+    let d2 = TurnDiffRecord {
+        flow_id: "f-switch".into(),
+        scope_key: "_orchestrator".into(),
+        turn_id: "turn-2".into(),
+        runtime_id: "codex".into(),
+        unified_diff: Some("diff-2".into()),
+        files_json: "[]".into(),
+        is_cumulative: false,
+        updated_at: "2027-01-01T00:00:02Z".into(),
+    };
+    store.upsert_turn_diff(&d1).unwrap();
+    store.upsert_turn_diff(&d2).unwrap();
+
+    // 无论是否清空旧句柄，切换运行时均不得销毁历史 turn_diffs
+    store
+        .stage_session_runtime_switch(
+            "f-switch",
+            "_orchestrator",
+            "codex",
+            Some("gpt-5.4"),
+            "claude-code",
+            Some("claude-sonnet-4-6"),
+            HandoffReason::ManualSwitch,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .list_turn_diffs("f-switch", Some("_orchestrator"))
+            .unwrap(),
+        vec![d1.clone(), d2.clone()]
+    );
+
+    store
+        .stage_session_runtime_switch(
+            "f-switch",
+            "_orchestrator",
+            "claude-code",
+            Some("claude-sonnet-4-6"),
+            "pi",
+            None,
+            HandoffReason::NodeConfigChanged,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .list_turn_diffs("f-switch", Some("_orchestrator"))
+            .unwrap(),
+        vec![d1, d2]
+    );
+}
+
+#[test]
+fn list_turn_diffs_uses_strict_total_order_with_mixed_valid_and_invalid_timestamps() {
+    let store = Store::open_in_memory().unwrap();
+    store.seed_flow_for_test("ws1", "f-sort");
+
+    // 构造在朴素混排比较下会破坏传递性的多时区 + 非法时间字符串组合
+    let cases = [
+        ("t-invalid-b", "2027-01-01T00:00:00-not-rfc"),
+        ("t-utc-z", "2027-01-01T00:00:00Z"),
+        ("t-invalid-a", "2027-01-01T00:00:00"),
+        ("t-utc-plus0", "2027-01-01T00:00:00+00:00"),
+        ("t-earlier-tz", "2027-01-01T00:00:00+02:00"), // UTC 为 2026-12-31T22:00:00Z，最早
+        ("t-later-tz", "2027-01-01T00:00:00-02:00"),   // UTC 为 2027-01-01T02:00:00Z，最晚合法
+        ("t-garbage", "not-a-timestamp"),
+    ];
+    for (turn_id, ts) in cases {
+        store
+            .upsert_turn_diff(&TurnDiffRecord {
+                flow_id: "f-sort".into(),
+                scope_key: "_orchestrator".into(),
+                turn_id: turn_id.into(),
+                runtime_id: "codex".into(),
+                unified_diff: None,
+                files_json: "[]".into(),
+                is_cumulative: false,
+                updated_at: ts.into(),
+            })
+            .unwrap();
+    }
+
+    let listed = store
+        .list_turn_diffs("f-sort", Some("_orchestrator"))
+        .unwrap();
+    let ordered_ids: Vec<&str> = listed.iter().map(|d| d.turn_id.as_str()).collect();
+    assert_eq!(
+        ordered_ids,
+        vec![
+            "t-earlier-tz",
+            "t-utc-plus0", // 与 t-utc-z 同 UTC 瞬间，字面 '+' < 'Z'
+            "t-utc-z",
+            "t-later-tz",
+            "t-invalid-a", // 非法串排在所有合法 RFC3339 之后并按字面升序
+            "t-invalid-b",
+            "t-garbage",
+        ]
     );
 }

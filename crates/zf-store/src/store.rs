@@ -2770,36 +2770,16 @@ impl Store {
         });
         rec.updated_at = now;
         self.upsert_session_runtime_binding(&rec)?;
-        self.delete_turn_diffs_for_scope(flow_id, scope_key)?;
         Ok(rec)
     }
 
-    /// 硬边界重置：自增 `context_epoch` 并清空所有已缓存的厂商会话句柄与待消费切换意图。
+    /// 硬边界重置：在单事务内自增 `context_epoch`、清空句柄与待消费切换意图，并同步清理该作用域的 `turn_diffs`。
     pub fn reset_session_runtime_epoch(
         &self,
         flow_id: &str,
         scope_key: &str,
     ) -> Result<SessionRuntimeBindingRecord, StoreError> {
-        let now = Utc::now().to_rfc3339();
-        let mut rec = self
-            .get_session_runtime_binding(flow_id, scope_key)?
-            .unwrap_or_else(|| SessionRuntimeBindingRecord {
-                flow_id: flow_id.to_string(),
-                scope_key: scope_key.to_string(),
-                active_runtime_id: None,
-                active_model_id: None,
-                context_epoch: 1,
-                handles: BTreeMap::new(),
-                pending_handoff: None,
-                updated_at: now.clone(),
-            });
-        rec.context_epoch = rec.context_epoch.saturating_add(1);
-        rec.handles.clear();
-        rec.pending_handoff = None;
-        rec.updated_at = now;
-        self.upsert_session_runtime_binding(&rec)?;
-        self.delete_turn_diffs_for_scope(flow_id, scope_key)?;
-        Ok(rec)
+        self.reset_session_runtime_epoch_tx(flow_id, scope_key)
     }
 
     pub fn update_agent_session_status(

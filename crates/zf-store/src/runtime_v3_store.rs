@@ -1,16 +1,17 @@
 //! 多运行时适配 v3 存储扩展：原生子代理追踪、会话级权限授权、CAS 审批裁决与会话运行选项更新。
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use zf_contracts::model::{ApprovalStatus, ApprovalVerdict};
 use zf_contracts::model_catalog::SYNTHETIC_OPTION_PREFIX;
 use zf_contracts::reasoning::canonical_model_memory_key;
 
-use crate::store::{FlowRecord, RuntimeHandleEntry, Store, StoreError};
+use crate::store::{
+    FlowRecord, RuntimeHandleEntry, SessionRuntimeBindingRecord, Store, StoreError,
+};
 
 /// 为 `FlowRecord` 提供与 SQLite 表默认列一致的默认值，避免调用方和测试夹具重复手写大量可选空字段。
 impl Default for FlowRecord {
@@ -120,11 +121,11 @@ pub struct TurnDiffRecord {
     pub updated_at: String,
 }
 
-/// 对 `RuntimeHandleEntry` 中 v3 扩展状态的局部补丁：
+/// 对 `RuntimeHandleEntry` 中 v3 扩展状态的局部补丁（仅用于进程内更新，不参与序列化）：
 /// - `None`：保持既有值不变；
 /// - `Some(Some(v))`：写入新值；
 /// - `Some(None)`：显式清空为 `None`。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeHandleV3Patch {
     pub context_usage: Option<Option<StoredContextUsage>>,
     pub auto_compaction_enabled: Option<Option<bool>>,
@@ -339,17 +340,11 @@ fn row_to_turn_diff_with_rowid(
     ))
 }
 
-/// 比较两条 RFC3339 时间戳的真实瞬间先后（规避 `Z` 与 `+00:00` 字面排序错位），解析失败时回退字典序。
-fn cmp_rfc3339_str(a: &str, b: &str) -> Ordering {
-    let a_trimmed = a.trim();
-    let b_trimmed = b.trim();
-    match (
-        chrono::DateTime::parse_from_rfc3339(a_trimmed),
-        chrono::DateTime::parse_from_rfc3339(b_trimmed),
-    ) {
-        (Ok(da), Ok(db)) => da.cmp(&db),
-        _ => a_trimmed.cmp(b_trimmed),
-    }
+/// 解析 RFC3339 时间戳为 UTC 瞬间；用于构造严格全序排序键与阈值比较。
+fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 /// 校验并归一化 `turn_diffs.files_json`：空串回退为 `"[]"`，非合法 JSON 数组直接拒绝。
@@ -1047,6 +1042,69 @@ impl Store {
         self.try_resolve_approval_cas_typed(approval_id, parsed_status, &parsed_verdict)
     }
 
+    /// 在单个 `Immediate` 事务内执行会话硬边界重置：自增 `context_epoch`、清空句柄与待消费切换意图，
+    /// 并同步清理该 `(flow_id, scope_key)` 下的 `turn_diffs`。
+    pub(crate) fn reset_session_runtime_epoch_tx(
+        &self,
+        flow_id: &str,
+        scope_key: &str,
+    ) -> Result<SessionRuntimeBindingRecord, StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(Option<String>, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT active_runtime_id, active_model_id, context_epoch
+                 FROM session_runtime_bindings
+                 WHERE flow_id = ?1 AND scope_key = ?2",
+                params![flow_id, scope_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let (active_runtime_id, active_model_id, prev_epoch) = match existing {
+            Some((rt, model, epoch)) => (rt, model, epoch.max(1) as u64),
+            None => (None, None, 1u64),
+        };
+        let next_epoch = prev_epoch.saturating_add(1);
+        tx.execute(
+            "INSERT INTO session_runtime_bindings (
+                flow_id, scope_key, active_runtime_id, active_model_id,
+                context_epoch, handles_json, pending_handoff_json, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, '{}', NULL, ?6)
+             ON CONFLICT(flow_id, scope_key) DO UPDATE SET
+                active_runtime_id = excluded.active_runtime_id,
+                active_model_id = excluded.active_model_id,
+                context_epoch = excluded.context_epoch,
+                handles_json = excluded.handles_json,
+                pending_handoff_json = excluded.pending_handoff_json,
+                updated_at = excluded.updated_at",
+            params![
+                flow_id,
+                scope_key,
+                active_runtime_id,
+                active_model_id,
+                next_epoch as i64,
+                now,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM turn_diffs WHERE flow_id = ?1 AND scope_key = ?2",
+            params![flow_id, scope_key],
+        )?;
+        tx.commit()?;
+        Ok(SessionRuntimeBindingRecord {
+            flow_id: flow_id.to_string(),
+            scope_key: scope_key.to_string(),
+            active_runtime_id,
+            active_model_id,
+            context_epoch: next_epoch,
+            handles: BTreeMap::new(),
+            pending_handoff: None,
+            updated_at: now,
+        })
+    }
+
     /// 原子更新指定 `(flow_id, scope_key, runtime_id)` 会话句柄中的 Phase 3A 扩展状态字段。
     ///
     /// 若会话绑定或目标运行时句柄尚不存在，返回 `Ok(None)`；更新成功返回落库后的最新 `RuntimeHandleEntry`。
@@ -1187,11 +1245,21 @@ impl Store {
                 indexed.push(row?);
             }
         }
-        // 使用真实 RFC3339 时间瞬间稳定排序，防止 Z 与 +00:00 混用时字典序颠倒
-        indexed.sort_by(|(ra, a), (rb, b)| {
-            cmp_rfc3339_str(&a.updated_at, &b.updated_at).then_with(|| ra.cmp(rb))
+        // 预解析 UTC 瞬间并构造严格全序键（合法 RFC3339 优先按 UTC 升序，非法串排后按字面与 rowid 稳定兜底）
+        let mut keyed: Vec<(bool, Option<DateTime<Utc>>, i64, TurnDiffRecord)> = indexed
+            .into_iter()
+            .map(|(rowid, rec)| {
+                let parsed = parse_rfc3339_utc(&rec.updated_at);
+                (parsed.is_none(), parsed, rowid, rec)
+            })
+            .collect();
+        keyed.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.3.updated_at.trim().cmp(b.3.updated_at.trim()))
+                .then_with(|| a.2.cmp(&b.2))
         });
-        Ok(indexed.into_iter().map(|(_, rec)| rec).collect())
+        Ok(keyed.into_iter().map(|(_, _, _, rec)| rec).collect())
     }
 
     /// 清理指定 Flow 下的全部 `turn_diffs` 快照。
@@ -1243,6 +1311,7 @@ impl Store {
         if target.is_empty() {
             return Ok(0);
         }
+        let target_utc = parse_rfc3339_utc(target);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut to_delete = Vec::new();
@@ -1255,7 +1324,11 @@ impl Store {
             })?;
             for row in rows {
                 let (turn_id, updated_at) = row?;
-                if cmp_rfc3339_str(&updated_at, target) != Ordering::Less {
+                let should_delete = match (parse_rfc3339_utc(&updated_at), target_utc) {
+                    (Some(row_dt), Some(target_dt)) => row_dt >= target_dt,
+                    _ => updated_at.trim() >= target,
+                };
+                if should_delete {
                     to_delete.push(turn_id);
                 }
             }
