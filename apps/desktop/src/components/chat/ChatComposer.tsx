@@ -542,6 +542,7 @@ export function ChatComposer({
   const effectiveQueueHeld = queueHeld !== undefined ? queueHeld : sessionSnap.queueHeld;
   const canSteer = activeCapabilities !== null ? v3Availability.canSteer : !flowId;
   const canNativeFollowup = v3Availability.canNativeFollowup;
+  const useNativeFollowup = canNativeFollowup && Boolean(onEnqueueNativeFollowup);
   const canConfigureQueueMode = v3Availability.canConfigureQueueMode;
   const effectiveCanShowTurnDiff =
     canShowTurnDiff !== undefined
@@ -1090,7 +1091,7 @@ export function ChatComposer({
       shouldRouteSubmitToNativeFollowup({
         isBusy,
         isSending: sending,
-        canNativeFollowup,
+        canNativeFollowup: useNativeFollowup,
         isSlash,
       }) &&
       onEnqueueNativeFollowup
@@ -2046,20 +2047,25 @@ export function ChatComposer({
               />
             )}
 
-            {isBusy && hasDraft && (
+            {isBusy && hasDraft && (() => {
+              const draftIsSlash =
+                Boolean(selectedCommand) ||
+                isSlashCommandText(buildCombinedDraftText(), attachments.length);
+              const showNativeAction = useNativeFollowup && !draftIsSlash;
+              return (
               <>
                 <button
                   type="button"
                   className="zf-tl-ghost-text"
                   disabled={enqueuingNative}
                   title={
-                    canNativeFollowup
+                    showNativeAction
                       ? `${t("runtimeV3.queue.enqueueNative")} (Enter)`
                       : "加入待发送队列 (Enter)"
                   }
                   onClick={() => void handleQueueCurrent()}
                 >
-                  {canNativeFollowup ? t("runtimeV3.queue.enqueueNative") : "排队"}
+                  {showNativeAction ? t("runtimeV3.queue.enqueueNative") : "排队"}
                 </button>
                 {canSteer && onSteerMessage && (
                   <button
@@ -2072,7 +2078,8 @@ export function ChatComposer({
                   </button>
                 )}
               </>
-            )}
+              );
+            })()}
 
             {isBusy && onInterrupt ? (
               forceStopReady ? (

@@ -130,25 +130,28 @@ export function resolveTurnDiffFiles(record: TurnDiffRecord | null): FileDiffEnt
   return [];
 }
 
-function parseEntryDiffLines(entry: FileDiffEntry): EditDiffLine[] {
-  const raw = entry.unified_diff?.trim() ?? "";
-  if (!raw) return [];
-  const parsed = parseUnifiedDiffToFiles(raw, entry.path, mapFileStatusToOp(entry.status));
+/**
+ * 解析单文件 `FileDiffEntry` 中的 unified diff 行：
+ * 仅清理首尾纯换行符，严禁调用 `.trim()` 剥离首行上下文的引导空格（`" "`）。
+ */
+export function parseEntryDiffLines(entry: FileDiffEntry): EditDiffLine[] {
+  const raw = entry.unified_diff ?? "";
+  if (!raw.trim()) return [];
+  const normalized = raw.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
+  if (!normalized) return [];
+  const parsed = parseUnifiedDiffToFiles(normalized, entry.path, mapFileStatusToOp(entry.status));
   if (parsed.length > 0) {
     return parsed.flatMap((f) => f.lines);
   }
   // 极简兜底：无 hunk 头的纯行文本
   const fallbackKind: "add" | "del" | "context" =
     entry.status === "added" ? "add" : entry.status === "deleted" ? "del" : "context";
-  return raw
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((line, idx) => ({
-      kind: fallbackKind,
-      oldLine: fallbackKind === "add" ? null : idx + 1,
-      newLine: fallbackKind === "del" ? null : idx + 1,
-      text: line,
-    }));
+  return normalized.split("\n").map((line, idx) => ({
+    kind: fallbackKind,
+    oldLine: fallbackKind === "add" ? null : idx + 1,
+    newLine: fallbackKind === "del" ? null : idx + 1,
+    text: line,
+  }));
 }
 
 function formatTurnPillLabel(diff: TurnDiffRecord, index: number): string {
@@ -170,6 +173,7 @@ const TurnDiffFileCard = memo(function TurnDiffFileCard({
   entry: FileDiffEntry;
   cardIndex: number;
 }) {
+  const { t } = useI18n();
   const [showAll, setShowAll] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -223,8 +227,8 @@ const TurnDiffFileCard = memo(function TurnDiffFileCard({
             <button
               type="button"
               className="zf-edit-diff-copy"
-              title="复制 Diff"
-              aria-label="复制 Diff"
+              title={t("runtimeV3.turnDiff.copyDiff")}
+              aria-label={t("runtimeV3.turnDiff.copyDiff")}
               onClick={handleCopy}
             >
               {copied ? (
@@ -278,7 +282,7 @@ const TurnDiffFileCard = memo(function TurnDiffFileCard({
               className="zf-edit-diff-more"
               onClick={() => setShowAll(true)}
             >
-              展开剩余 {hiddenCount} 行
+              {t("runtimeV3.turnDiff.expandMoreLines", { count: hiddenCount })}
             </button>
           )}
         </div>
@@ -410,8 +414,10 @@ export function TurnDiffSheet({
               type="button"
               className="zf-tdiff-icon-btn"
               disabled={loading}
-              title={loading ? t("runtimeV3.turnDiff.loading") : "刷新"}
-              aria-label={loading ? t("runtimeV3.turnDiff.loading") : "刷新"}
+              title={loading ? t("runtimeV3.turnDiff.loading") : t("runtimeV3.turnDiff.refresh")}
+              aria-label={
+                loading ? t("runtimeV3.turnDiff.loading") : t("runtimeV3.turnDiff.refresh")
+              }
               onClick={() => void onRefresh()}
             >
               <RefreshCw
@@ -426,7 +432,8 @@ export function TurnDiffSheet({
             <button
               type="button"
               className="zf-tdiff-icon-btn"
-              aria-label="关闭"
+              title={t("runtimeV3.turnDiff.close")}
+              aria-label={t("runtimeV3.turnDiff.close")}
               onClick={onClose}
             >
               <X size={14} strokeWidth={1.5} aria-hidden="true" />

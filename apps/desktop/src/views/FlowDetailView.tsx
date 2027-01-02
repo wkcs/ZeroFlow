@@ -18,6 +18,7 @@ import {
   Workflow,
 } from "lucide-react";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 import { subscribeHostEvent, useHostStore } from "../stores/hostStore";
 import { HostConnectionBanner } from "../components/remote/HostConnectionBanner";
 import { FlowDetailLoadingSheet } from "../components/flow/FlowDetailLoadingSheet";
@@ -194,6 +195,7 @@ export function FlowDetailView({
   onOpenPlaybookInStudio,
   onWorktreeChanged,
 }: Props) {
+  const { t } = useI18n();
   const sessionKey = useMemo(() => makeFlowSessionKey(hostId, flowId), [hostId, flowId]);
   const hostApi = useMemo(() => api.forHost(hostId), [hostId]);
   const { statuses: hostStatuses } = useHostStore();
@@ -435,7 +437,7 @@ export function FlowDetailView({
       const titleMap: Record<typeof kind, string> = {
         canvas: "画布",
         artifacts: "交付件",
-        diff: "变更",
+        diff: t("runtimeV3.turnDiff.tabLabel"),
         files: "文件",
         terminal: "终端",
       };
@@ -454,7 +456,7 @@ export function FlowDetailView({
       });
       setActiveBrowserTabId(id);
     },
-    [hostId, flowId, getArtifactGroupCount, v3Actions.canShowTurnDiff, v3Actions.latestTurnDiffFileCount, v3Actions.refreshTurnDiffs]
+    [hostId, flowId, getArtifactGroupCount, t, v3Actions.canShowTurnDiff, v3Actions.latestTurnDiffFileCount, v3Actions.refreshTurnDiffs]
   );
   openArtifactsForSlashRef.current = () => openCoreBrowserTab("artifacts");
   openTurnDiffForSlashRef.current = () => openCoreBrowserTab("diff");
@@ -626,6 +628,7 @@ export function FlowDetailView({
     ) => {
       if (target.mode === "core") {
         if (target.kind === "diff") {
+          if (!v3Actions.canShowTurnDiff) return;
           void v3Actions.refreshTurnDiffs(false);
         }
         const existingId = `core:${target.kind}`;
@@ -638,7 +641,7 @@ export function FlowDetailView({
         const titleMap = {
           canvas: "画布",
           artifacts: "交付件",
-          diff: "变更",
+          diff: t("runtimeV3.turnDiff.tabLabel"),
           files: "文件",
           terminal: "终端",
         };
@@ -743,7 +746,7 @@ export function FlowDetailView({
       );
       setActiveBrowserTabId(fileTabId);
     },
-    [browserTabs, hostId, flowId, getArtifactGroupCount, v3Actions.latestTurnDiffFileCount, v3Actions.refreshTurnDiffs]
+    [browserTabs, hostId, flowId, getArtifactGroupCount, t, v3Actions.canShowTurnDiff, v3Actions.latestTurnDiffFileCount, v3Actions.refreshTurnDiffs]
   );
 
   // 快捷键 1 / 2 / 3 / 4 / 5 快速切换右侧浏览器：画布 / 轨迹 / 交付件 / 文件 / 终端
@@ -1547,34 +1550,39 @@ export function FlowDetailView({
     });
   }, [detail?.artifacts]);
 
-  // 同步交付件与原生变更计数角标（不支持原生 Diff 且无历史记录时自动关闭残留 diff 标签）
+  // 同步交付件与原生变更计数角标（不支持原生 Diff 且无历史记录时纯函数过滤残留 diff 标签）
   useEffect(() => {
     const count = groupedArtifacts.length;
     const diffCount = v3Actions.latestTurnDiffFileCount;
     setBrowserTabs((prev) => {
       let changed = false;
       const next: ContentBrowserTab[] = [];
-      for (const t of prev) {
-        if (t.id === "core:diff" && !v3Actions.canShowTurnDiff) {
+      for (const tab of prev) {
+        if (tab.id === "core:diff" && !v3Actions.canShowTurnDiff) {
           changed = true;
           continue;
         }
-        if (t.id === "core:artifacts" && t.count !== count) {
+        if (tab.id === "core:artifacts" && tab.count !== count) {
           changed = true;
-          next.push({ ...t, count });
-        } else if (t.id === "core:diff" && t.count !== diffCount) {
+          next.push({ ...tab, count });
+        } else if (tab.id === "core:diff" && tab.count !== diffCount) {
           changed = true;
-          next.push({ ...t, count: diffCount });
+          next.push({ ...tab, count: diffCount });
         } else {
-          next.push(t);
+          next.push(tab);
         }
-      }
-      if (changed && activeBrowserTabId === "core:diff" && !v3Actions.canShowTurnDiff) {
-        setActiveBrowserTabId(next[0]?.id ?? "core:canvas");
       }
       return changed ? next : prev;
     });
-  }, [groupedArtifacts.length, v3Actions.canShowTurnDiff, v3Actions.latestTurnDiffFileCount, activeBrowserTabId]);
+  }, [groupedArtifacts.length, v3Actions.canShowTurnDiff, v3Actions.latestTurnDiffFileCount]);
+
+  // 独立效应修正失效的 activeBrowserTabId（避免在 state updater 内嵌套 setState，空表安全回退 ""）
+  useEffect(() => {
+    if (!activeBrowserTabId) return;
+    if (!browserTabs.some((tab) => tab.id === activeBrowserTabId)) {
+      setActiveBrowserTabId(browserTabs[0]?.id ?? "");
+    }
+  }, [browserTabs, activeBrowserTabId]);
 
   const modalArtifactGroup = useMemo(() => {
     if (!artifactModalTarget) return null;
@@ -1947,7 +1955,7 @@ export function FlowDetailView({
             onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
             onResumeQueue={v3Actions.handleResumeQueue} onClearQueue={v3Actions.handleClearQueue}
             onReorderQueued={v3Actions.handleReorderQueued} onUpdateQueued={v3Actions.handleUpdateQueued}
-            onEnqueueNativeFollowup={v3Actions.handleEnqueueNativeFollowup} onConfigureQueue={v3Actions.handleConfigureQueue}
+            onEnqueueNativeFollowup={isTurnBusyForHook ? v3Actions.handleEnqueueNativeFollowup : undefined} onConfigureQueue={v3Actions.handleConfigureQueue}
             configuringQueue={v3Actions.configuringQueue} nativeQueuedCount={v3Actions.nativeQueuedCount}
             canShowTurnDiff={v3Actions.canShowTurnDiff} turnDiffOpen={browserOpen && activeBrowserTabId === "core:diff"}
             turnDiffCount={v3Actions.latestTurnDiffFileCount} onOpenTurnDiff={() => openCoreBrowserTab("diff")}

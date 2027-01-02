@@ -233,7 +233,11 @@ const DrawerThinkingRow = memo(function DrawerThinkingRow({
     [effectiveContent, isActiveStreaming, unbounded]
   );
 
-  const preview = useMemo(() => extractThinkingPreview(effectiveContent), [effectiveContent]);
+  // 展开态与流式态不展示单行摘要，跳过正则扫描；收起态仅截取前 512 字符保证 O(1) 渲染成本
+  const preview = useMemo(
+    () => (expanded || isActiveStreaming ? "" : extractThinkingPreview(effectiveContent.slice(0, 512))),
+    [expanded, isActiveStreaming, effectiveContent]
+  );
   const normalizedMd = useMemo(
     () =>
       renderPlan.mode === "plain-tail" ? "" : normalizeThinkingMarkdown(renderPlan.displayText),

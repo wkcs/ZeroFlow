@@ -29,7 +29,7 @@ import {
   shouldRouteSubmitToNativeFollowup,
   shouldShowTurnDiffEntry,
 } from "../src/components/chat/runtimeV3Capabilities";
-import { resolveTurnDiffFiles } from "../src/components/chat/TurnDiffSheet";
+import { parseEntryDiffLines, resolveTurnDiffFiles } from "../src/components/chat/TurnDiffSheet";
 import { isNativeImeKeyEvent } from "../src/utils/ime";
 import type {
   FlowRecord,
@@ -884,5 +884,35 @@ describe("Task 10 队列 Hold / 原生 Follow-up / Steer 门控与 TurnDiff 诚�
     expect(fromUnified[0]?.path).toBe("src/lib.rs");
     expect(fromUnified[0]?.additions).toBe(1);
     expect(fromUnified[0]?.deletions).toBe(1);
+  });
+
+  test("parseEntryDiffLines 不得剥离无 @@ 头首行上下文的引导空格（零丢行）", () => {
+    const lines = parseEntryDiffLines({
+      path: "src/sample.ts",
+      old_path: null,
+      status: "modified",
+      unified_diff: " const a = 1;\n+const b = 2;\n const c = 3;\n",
+      additions: 1,
+      deletions: 0,
+    });
+    expect(lines.length).toBe(3);
+    expect(lines[0]?.kind).toBe("context");
+    expect(lines[0]?.text).toBe("const a = 1;");
+    expect(lines[1]?.kind).toBe("add");
+    expect(lines[1]?.text).toBe("const b = 2;");
+    expect(lines[2]?.kind).toBe("context");
+    expect(lines[2]?.text).toBe("const c = 3;");
+
+    // 仅含空白字符的空 diff 返回空数组
+    expect(
+      parseEntryDiffLines({
+        path: "src/empty.ts",
+        old_path: null,
+        status: "modified",
+        unified_diff: "   \n\n  ",
+        additions: 0,
+        deletions: 0,
+      })
+    ).toEqual([]);
   });
 });

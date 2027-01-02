@@ -556,7 +556,7 @@ export function ComposerQueueTray({
                               {src ? (
                                 <img src={src} alt={img.name} className="zf-tl-queue-thumb" />
                               ) : (
-                                <ImageIcon size={12} strokeWidth={1.5} aria-hidden="true" />
+                                <ImageIcon size={13} strokeWidth={1.5} aria-hidden="true" />
                               )}
                             </span>
                           );
@@ -587,7 +587,7 @@ export function ComposerQueueTray({
                         className="zf-queue-inline-btn"
                         onClick={cancelInlineEdit}
                       >
-                        <X size={12} strokeWidth={1.5} aria-hidden="true" />
+                        <X size={13} strokeWidth={1.5} aria-hidden="true" />
                         <span>{t("runtimeV3.queue.cancelEdit")}</span>
                       </button>
                       <button
@@ -595,7 +595,7 @@ export function ComposerQueueTray({
                         className="zf-queue-inline-btn is-primary"
                         onClick={() => commitInlineEdit(q)}
                       >
-                        <Check size={12} strokeWidth={1.5} aria-hidden="true" />
+                        <Check size={13} strokeWidth={1.5} aria-hidden="true" />
                         <span>{t("runtimeV3.queue.saveEdit")}</span>
                       </button>
                     </div>
@@ -621,7 +621,7 @@ export function ComposerQueueTray({
                                 {src ? (
                                   <img src={src} alt={img.name} className="zf-tl-queue-thumb" />
                                 ) : (
-                                  <ImageIcon size={12} strokeWidth={1.5} aria-hidden="true" />
+                                  <ImageIcon size={13} strokeWidth={1.5} aria-hidden="true" />
                                 )}
                               </button>
                             );

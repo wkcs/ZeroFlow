@@ -12,6 +12,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { api } from "../../api";
+import { useI18n } from "../../i18n";
 import { LOCAL_HOST_ID, type FsSearchHit, type HostId, type IndexedUiSlot } from "../../types";
 import { Badge, Card, StatusBadge } from "../ui";
 
@@ -57,6 +58,7 @@ export function BrowserNewTabPane({
   onOpenFile,
   onOpenPluginSlot,
 }: Props) {
+  const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<FsSearchHit[]>([]);
   const [loading, setLoading] = useState(false);
@@ -162,7 +164,7 @@ export function BrowserNewTabPane({
                         </Badge>
                       )}
                     </div>
-                    <span>轮次变更</span>
+                    <span>{t("runtimeV3.turnDiff.title")}</span>
                   </Card>
                 )}
                 {coreTabKinds.includes("files") && (

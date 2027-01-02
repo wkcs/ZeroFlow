@@ -169,6 +169,7 @@ export function ContentBrowserTabBar({
         {tabs.map((tab, idx) => {
           const active = tab.id === activeTabId;
           const prevActive = idx > 0 && tabs[idx - 1]?.id === activeTabId;
+          const displayTitle = tab.kind === "diff" ? t("runtimeV3.turnDiff.tabLabel") : tab.title;
           return (
             <div
               key={tab.id}
@@ -180,7 +181,7 @@ export function ContentBrowserTabBar({
                 tab.artifactKey ||
                 (tab.nodeKey && tab.nodeKey !== tab.title
                   ? `${tab.title} (${tab.nodeKey})`
-                  : tab.title)
+                  : displayTitle)
               }
               className={`zf-browser-tab ${active ? "is-active" : ""} ${
                 prevActive ? "is-after-active" : ""
@@ -251,14 +252,14 @@ export function ContentBrowserTabBar({
               <span className="zf-browser-tab-icon">
                 <TabIcon kind={tab.kind} />
               </span>
-              <span className="zf-browser-tab-title">{tab.title}</span>
+              <span className="zf-browser-tab-title">{displayTitle}</span>
               {typeof tab.count === "number" && tab.count > 0 && (
                 <span className="zf-browser-tab-count zf-tabular">{tab.count}</span>
               )}
               <button
                 type="button"
                 className="zf-browser-tab-close"
-                aria-label={`关闭 ${tab.title}`}
+                aria-label={`关闭 ${displayTitle}`}
                 title="关闭标签页"
                 onClick={(e) => {
                   e.stopPropagation();
