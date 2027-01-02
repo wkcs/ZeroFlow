@@ -9,9 +9,8 @@ use chrono::Utc;
 use tokio::sync::watch;
 use zf_contracts::zeroflow_runtime::adapter::{AdapterClient, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, CheckpointRef, CompactionPhase, CompactionStatusEvent, ContextUsageSnapshot,
-    FileDiffEntry, PermissionReply, PermissionReplyDecision, SessionOpenSpec, TurnDiffEvent,
-    TurnRequest,
+    AgentEvent, CompactionPhase, CompactionStatusEvent, ContextUsageSnapshot, FileDiffEntry,
+    PermissionReply, PermissionReplyDecision, SessionOpenSpec, TurnDiffEvent, TurnRequest,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
@@ -44,12 +43,6 @@ pub(crate) struct TurnStreamAccumulator {
     pub last_input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
-    /// 本轮观测到的最新原生上下文占用快照。
-    pub latest_context_usage: Option<ContextUsageSnapshot>,
-    /// 本轮捕获到的原生检查点列表（按 checkpoint_id 去重更新）。
-    pub checkpoints: Vec<CheckpointRef>,
-    /// 本轮捕获到的原生轮次/会话 Diff 事件列表。
-    pub turn_diffs: Vec<TurnDiffEvent>,
     record_events: bool,
 }
 
@@ -96,10 +89,28 @@ pub(crate) fn serialize_file_diff_entries_value(files: &[FileDiffEntry]) -> serd
     )
 }
 
-/// 将 `TurnDiffEvent` 序列化为带 UTC 时间戳的流式 JSON 载荷。
-pub(crate) fn serialize_turn_diff_delta(diff: &TurnDiffEvent, updated_at: &str) -> String {
+/// 统一归一化 `TurnDiffEvent.turn_id`：优先使用事件自身非空 ID，否则回退当前回合 ID，均为空时回退 `"_turn"`，
+/// 确保实时流 `AgentStreamDelta(role="turn_diff")` 与 SQLite `turn_diffs` 落盘键 100% 一致。
+pub(crate) fn normalize_turn_diff_turn_id(raw_turn_id: &str, fallback_turn_id: &str) -> String {
+    let raw = raw_turn_id.trim();
+    if !raw.is_empty() {
+        return raw.to_string();
+    }
+    let fb = fallback_turn_id.trim();
+    if !fb.is_empty() {
+        return fb.to_string();
+    }
+    "_turn".to_string()
+}
+
+/// 将 `TurnDiffEvent` 序列化为带 UTC 时间戳与归一化 `turn_id` 的流式 JSON 载荷。
+pub(crate) fn serialize_turn_diff_delta(
+    diff: &TurnDiffEvent,
+    effective_turn_id: &str,
+    updated_at: &str,
+) -> String {
     serde_json::json!({
-        "turn_id": diff.turn_id,
+        "turn_id": effective_turn_id,
         "unified_diff": diff.unified_diff,
         "files": serialize_file_diff_entries_value(&diff.files),
         "is_cumulative": diff.is_cumulative,
@@ -146,9 +157,6 @@ impl TurnStreamAccumulator {
             last_input_tokens: 0,
             output_tokens: 0,
             cache_read_tokens: 0,
-            latest_context_usage: None,
-            checkpoints: Vec::new(),
-            turn_diffs: Vec::new(),
             record_events,
         }
     }
@@ -497,7 +505,6 @@ impl TurnStreamAccumulator {
                 self.cache_read_tokens = self.cache_read_tokens.saturating_add(u.cache_read_tokens);
             }
             AgentEvent::ContextUsage(snap) => {
-                self.latest_context_usage = Some(snap.clone());
                 self.last_input_tokens = self.last_input_tokens.max(snap.used_tokens);
                 let now = Utc::now().to_rfc3339();
                 emit(
@@ -509,27 +516,9 @@ impl TurnStreamAccumulator {
                     serialize_context_usage_delta(snap, &now),
                 );
             }
-            AgentEvent::CheckpointRecorded(cp) => {
-                if let Some(existing) = self
-                    .checkpoints
-                    .iter_mut()
-                    .find(|c| c.checkpoint_id == cp.checkpoint_id)
-                {
-                    *existing = cp.clone();
-                } else {
-                    self.checkpoints.push(cp.clone());
-                }
-            }
             AgentEvent::TurnDiff(diff) => {
-                if let Some(existing) = self
-                    .turn_diffs
-                    .iter_mut()
-                    .find(|d| d.turn_id == diff.turn_id)
-                {
-                    *existing = diff.clone();
-                } else {
-                    self.turn_diffs.push(diff.clone());
-                }
+                let effective_turn_id =
+                    normalize_turn_diff_turn_id(&diff.turn_id, expected_turn_id);
                 let now = Utc::now().to_rfc3339();
                 emit(
                     "turn_diff",
@@ -537,7 +526,7 @@ impl TurnStreamAccumulator {
                     None,
                     None,
                     None,
-                    serialize_turn_diff_delta(diff, &now),
+                    serialize_turn_diff_delta(diff, &effective_turn_id, &now),
                 );
             }
             AgentEvent::CompactionStatus(st) => {
@@ -805,21 +794,21 @@ pub(crate) async fn run_ephemeral_single_turn(
     {
         Ok(Ok(rx)) => rx,
         Ok(Err(err)) => {
-            close_guard.session = None;
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 session.close(InvokeOpts::default()),
             )
             .await;
+            close_guard.session = None;
             return Err(err.to_string());
         }
         Err(_) => {
-            close_guard.session = None;
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 session.close(InvokeOpts::default()),
             )
             .await;
+            close_guard.session = None;
             return Ok(None);
         }
     };
@@ -832,30 +821,30 @@ pub(crate) async fn run_ephemeral_single_turn(
     {
         Ok(Ok(WitResult::Ok(tid))) => tid,
         Ok(Ok(WitResult::Err(err))) => {
-            close_guard.session = None;
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 session.close(InvokeOpts::default()),
             )
             .await;
+            close_guard.session = None;
             return Err(err);
         }
         Ok(Err(err)) => {
-            close_guard.session = None;
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 session.close(InvokeOpts::default()),
             )
             .await;
+            close_guard.session = None;
             return Err(err.to_string());
         }
         Err(_) => {
-            close_guard.session = None;
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 session.close(InvokeOpts::default()),
             )
             .await;
+            close_guard.session = None;
             return Ok(None);
         }
     };
@@ -911,21 +900,21 @@ pub(crate) async fn run_ephemeral_single_turn(
             session.interrupt_turn(turn_id, true, InvokeOpts::default()),
         )
         .await;
-        close_guard.session = None;
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             session.close(InvokeOpts::default()),
         )
         .await;
+        close_guard.session = None;
         return Ok(None);
     }
 
-    close_guard.session = None;
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
         session.close(InvokeOpts::default()),
     )
     .await;
+    close_guard.session = None;
 
     Ok(Some(EphemeralTurnOutput {
         text,

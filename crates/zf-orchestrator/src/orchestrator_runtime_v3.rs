@@ -41,7 +41,8 @@ use crate::permission_gateway::{
     PermissionGatewayEventCallback, PermissionGatewayOutcome, ResolvedBatch, WorkflowPhysicalLock,
 };
 use crate::runtime_v3_bridge::{
-    interrupt_active_sessions_concurrently, serialize_file_diff_entries_value,
+    interrupt_active_sessions_concurrently, normalize_turn_diff_turn_id,
+    serialize_file_diff_entries_value,
 };
 use crate::session_pool::SessionPoolKey;
 
@@ -1108,15 +1109,8 @@ impl LiveInteractionBridge {
             }
             AgentEvent::TurnDiff(diff) => {
                 if let Some(ref rt_id) = self.runtime_id {
-                    let effective_turn_id = if diff.turn_id.trim().is_empty() {
-                        if self.turn_id.trim().is_empty() {
-                            "_turn".to_string()
-                        } else {
-                            self.turn_id.clone()
-                        }
-                    } else {
-                        diff.turn_id.clone()
-                    };
+                    let effective_turn_id =
+                        normalize_turn_diff_turn_id(&diff.turn_id, &self.turn_id);
                     let files_json = serialize_file_diff_entries_value(&diff.files).to_string();
                     let rec = TurnDiffRecord {
                         flow_id: self.flow_id.clone(),

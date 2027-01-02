@@ -61,6 +61,7 @@ const WARM_HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 const NATIVE_SHORT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const NATIVE_MEDIUM_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const NATIVE_SIDE_QUESTION_TIMEOUT: Duration = Duration::from_secs(60);
+const NATIVE_COMPACT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// 会话原生队列投放策略快照。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +146,7 @@ struct ResolvedOrchestratorRuntime {
     flow: FlowRecord,
     binding: Option<SessionRuntimeBindingRecord>,
     runtime_id: String,
+    adapter_id: String,
     runtime_cfg: Option<RuntimeConfigRecord>,
     capabilities: RuntimeCapability,
     vendor_session_id: Option<String>,
@@ -155,13 +157,14 @@ struct ResolvedOrchestratorRuntime {
 struct ExclusiveSessionGuard {
     warm_pool: Arc<WarmSessionPool>,
     handle: PooledSessionHandle,
+    evict_on_finish: bool,
     finished: bool,
 }
 
 impl ExclusiveSessionGuard {
     async fn finish(mut self, evict: bool) {
         self.finished = true;
-        finalize_pooled_turn(&self.warm_pool, &self.handle, evict).await;
+        finalize_pooled_turn(&self.warm_pool, &self.handle, evict || self.evict_on_finish).await;
     }
 }
 
@@ -177,12 +180,75 @@ impl Drop for ExclusiveSessionGuard {
     }
 }
 
+/// 共享原生会话租约：复用活跃主回合或热池会话时零额外开销；
+/// 对 Workflow 冷态暖启的控制类只读会话不入热池，在 `release()` 或 `Drop` 时保证关闭回收。
+struct SharedSessionLease {
+    session: Arc<AgentSession>,
+    ephemeral_cleanup: Option<(Arc<AgentSession>, Arc<dyn Send + Sync>)>,
+}
+
+impl SharedSessionLease {
+    fn borrowed(session: Arc<AgentSession>) -> Self {
+        Self {
+            session,
+            ephemeral_cleanup: None,
+        }
+    }
+
+    fn ephemeral(session: Arc<AgentSession>, resources: Arc<dyn Send + Sync>) -> Self {
+        Self {
+            session: Arc::clone(&session),
+            ephemeral_cleanup: Some((session, resources)),
+        }
+    }
+
+    async fn release(mut self) {
+        if let Some((sess, _res)) = self.ephemeral_cleanup.take() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                sess.close(InvokeOpts::default()),
+            )
+            .await;
+        }
+    }
+}
+
+impl Drop for SharedSessionLease {
+    fn drop(&mut self) {
+        if let Some((sess, res)) = self.ephemeral_cleanup.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _keep_alive = res;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        sess.close(InvokeOpts::default()),
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+}
+
 struct TempStageDirGuard(PathBuf);
 
 impl Drop for TempStageDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn uses_exclusive_fork_checkpoint(runtime_id: &str, adapter_id: &str) -> bool {
+    let matches_key = |raw: &str| {
+        let k = raw.trim().to_ascii_lowercase();
+        matches!(k.as_str(), "codex" | "agy" | "antigravity" | "opencode")
+            || k.contains("codex")
+            || k.contains("opencode")
+            || k.contains("antigravity")
+            || k.starts_with("agy-")
+            || k.ends_with("-agy")
+    };
+    matches_key(adapter_id) || matches_key(runtime_id)
 }
 
 fn clean_opt(raw: Option<&str>) -> Option<String> {
@@ -371,10 +437,10 @@ impl OrchestratorService {
         let runtime_cfg = store.get_runtime_config(&runtime_id)?;
         let adapter_id = runtime_cfg
             .as_ref()
-            .map(|c| c.adapter_id.as_str())
-            .unwrap_or(runtime_id.as_str());
+            .map(|c| c.adapter_id.clone())
+            .unwrap_or_else(|| runtime_id.clone());
         let capabilities = resolve_runtime_capability(
-            adapter_id,
+            &adapter_id,
             runtime_cfg
                 .as_ref()
                 .and_then(|c| c.cached_scan_json.as_deref()),
@@ -388,7 +454,11 @@ impl OrchestratorService {
             .or_else(|| {
                 legacy_hint
                     .as_ref()
-                    .filter(|h| h.inferred_runtime_id.as_deref() == Some(runtime_id.as_str()))
+                    .filter(|h| {
+                        h.inferred_runtime_id
+                            .as_deref()
+                            .is_none_or(|rt| rt == runtime_id.as_str())
+                    })
                     .and_then(|h| clean_opt(Some(h.vendor_session_id.as_str())))
             });
         let model_id = handle
@@ -400,6 +470,7 @@ impl OrchestratorService {
             flow,
             binding,
             runtime_id,
+            adapter_id,
             runtime_cfg,
             capabilities,
             vendor_session_id,
@@ -461,30 +532,54 @@ impl OrchestratorService {
             &effective_workdir,
             None,
         );
-        let mcp_servers = if ctx.capabilities.supports_mcp {
-            vec![crate::execenv::build_zeroflow_ui_mcp_spec(
-                &zf_bin,
-                &self.socket_endpoint,
-                &run_token,
-                &ctx.flow.flow_id,
-                ORCH_SCOPE_KEY,
-                &stage_dir,
-                &effective_workdir,
-                Some("ask,permission"),
-            )]
-        } else {
-            Vec::new()
-        };
-        let hooks = crate::execenv::build_native_ask_guard_hooks(&ctx.capabilities.hooks, &zf_bin);
-        let disallowed_tools = crate::execenv::native_ask_disallowed_tools();
-        let system_prompt = if is_plain_chat_workflow_id(&ctx.flow.workflow_id) {
-            build_plain_chat_system_prompt(
+        let is_plain = is_plain_chat_workflow_id(&ctx.flow.workflow_id);
+        // 对 Workflow 冷态暖启的控制类操作严格收紧物理锁为只读无工具，严禁无工作流物理锁的会话具备写/Shell 能力
+        let (mcp_servers, hooks, system_prompt, permission_mode, tool_policy) = if is_plain {
+            let mcp_servers = if ctx.capabilities.supports_mcp {
+                vec![crate::execenv::build_zeroflow_ui_mcp_spec(
+                    &zf_bin,
+                    &self.socket_endpoint,
+                    &run_token,
+                    &ctx.flow.flow_id,
+                    ORCH_SCOPE_KEY,
+                    &stage_dir,
+                    &effective_workdir,
+                    Some("ask,permission"),
+                )]
+            } else {
+                Vec::new()
+            };
+            let hooks =
+                crate::execenv::build_native_ask_guard_hooks(&ctx.capabilities.hooks, &zf_bin);
+            let disallowed_tools = crate::execenv::native_ask_disallowed_tools();
+            let system_prompt = build_plain_chat_system_prompt(
                 ctx.capabilities.supports_mcp,
                 ctx.capabilities.skill_delivery,
                 None,
+            );
+            let tool_policy = ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: Vec::new(),
+                disallowed_tools,
+                zf_bin_path: zf_bin,
+            };
+            (
+                mcp_servers,
+                hooks,
+                system_prompt,
+                ctx.flow.permission_mode.clone(),
+                tool_policy,
             )
         } else {
-            String::new()
+            let tool_policy = ToolPolicySpec {
+                allow_shell: false,
+                allow_file_write: false,
+                allowed_tools: Vec::new(),
+                disallowed_tools: vec!["*".to_string()],
+                zf_bin_path: zf_bin,
+            };
+            (Vec::new(), Vec::new(), String::new(), None, tool_policy)
         };
 
         let open_spec = SessionOpenSpec {
@@ -496,7 +591,7 @@ impl OrchestratorService {
                     .as_ref()
                     .and_then(|c| c.default_reasoning_effort.clone())
             }),
-            permission_mode: ctx.flow.permission_mode.clone(),
+            permission_mode,
             interaction_mode: parse_interaction_mode(&ctx.flow.interaction_mode),
             extra_options: extra_options_map_to_values(&ctx.flow.extra_options),
             binary_path: ctx
@@ -513,25 +608,19 @@ impl OrchestratorService {
             mcp_servers,
             hooks,
             skill_roots: Vec::new(),
-            tool_policy: ToolPolicySpec {
-                allow_shell: true,
-                allow_file_write: true,
-                allowed_tools: Vec::new(),
-                disallowed_tools,
-                zf_bin_path: zf_bin,
-            },
+            tool_policy,
             resume_session_id: Some(vendor_session_id.to_string()),
         };
 
         Ok((open_spec, token_id, stage_dir, resources))
     }
 
-    /// 供可与运行中主回合并发执行的原生操作（`/btw`、队列、自动压缩开关、分叉）获取存活或冷态暖启会话。
-    /// 绝不抢占运行中主回合的事件订阅槽位，并在冷态时依据 `session_runtime_binding` 自动暖启入池。
+    /// 供可与运行中主回合并发执行的原生操作（`/btw`、队列配置、自动压缩开关、分叉）获取存活或冷态暖启会话。
+    /// 绝不抢占运行中主回合的事件订阅槽位；Workflow 冷态暖启采用只读无工具隔离会话且不留存热池。
     async fn ensure_live_orchestrator_session_shared(
         &self,
         ctx: &ResolvedOrchestratorRuntime,
-    ) -> Result<Arc<AgentSession>, OrchestratorError> {
+    ) -> Result<SharedSessionLease, OrchestratorError> {
         let flow_id = ctx.flow.flow_id.as_str();
         let rt_id = ctx.runtime_id.as_str();
 
@@ -539,7 +628,7 @@ impl OrchestratorService {
         if let Some((active_ref, active_rt)) = self.active_runs.active_orchestrator_session(flow_id)
         {
             if active_rt == rt_id {
-                return Ok(active_ref.session);
+                return Ok(SharedSessionLease::borrowed(active_ref.session));
             }
         }
 
@@ -552,7 +641,7 @@ impl OrchestratorService {
                 Ok(Ok(health)) if health.alive
             );
             if alive {
-                return Ok(sess);
+                return Ok(SharedSessionLease::borrowed(sess));
             }
             let _ = self.warm_pool.evict_generation(&pool_key, generation).await;
         }
@@ -569,6 +658,23 @@ impl OrchestratorService {
             .map_err(|e| OrchestratorError::Runtime(e.to_string()))?;
         let (open_spec, token_id, stage_dir, resources) =
             self.build_warm_resume_open_spec(ctx, vendor_sid)?;
+
+        // Workflow 冷态控制会话仅用于只读控制 RPC，绝不入热池供后续写执行误复用
+        if !is_plain_chat_workflow_id(&ctx.flow.workflow_id) {
+            let session = match tokio::time::timeout(
+                NATIVE_MEDIUM_RPC_TIMEOUT,
+                adapter.open_session(open_spec, InvokeOpts::default()),
+            )
+            .await
+            {
+                Ok(Ok(WitResult::Ok(session))) => Arc::new(session),
+                Ok(Ok(WitResult::Err(err))) => return Err(OrchestratorError::Runtime(err)),
+                Ok(Err(err)) => return Err(OrchestratorError::Runtime(err.to_string())),
+                Err(_) => return Err(OrchestratorError::Runtime("冷态暖启工作流控制会话超时".into())),
+            };
+            return Ok(SharedSessionLease::ephemeral(session, resources));
+        }
+
         let fingerprint = compute_stage_fingerprint(&open_spec);
         let attachments = SessionOpenAttachments {
             initial_bound_session_id: Some(vendor_sid.to_string()),
@@ -593,7 +699,7 @@ impl OrchestratorService {
         self.warm_pool
             .finish_turn(&pool_key, handle.generation, Instant::now())
             .await;
-        Ok(sess)
+        Ok(SharedSessionLease::borrowed(sess))
     }
 
     /// 供需要独占会话与事件流的原生运维操作（`compact` / `rewind`）借出空闲热会话或冷态暖启。
@@ -624,6 +730,7 @@ impl OrchestratorService {
                     return Ok(ExclusiveSessionGuard {
                         warm_pool: Arc::clone(&self.warm_pool),
                         handle,
+                        evict_on_finish: false,
                         finished: false,
                     });
                 }
@@ -667,11 +774,117 @@ impl OrchestratorService {
             })
             .await
             .map_err(OrchestratorError::Runtime)?;
+        // Workflow 冷态只读控制会话用毕必须立即驱逐，绝不留在热池供后续写执行误复用
+        let evict_on_finish = !is_plain_chat_workflow_id(&ctx.flow.workflow_id);
         Ok(ExclusiveSessionGuard {
             warm_pool: Arc::clone(&self.warm_pool),
             handle,
+            evict_on_finish,
             finished: false,
         })
+    }
+
+    /// 写入活跃运行时的 Phase 3A 状态补丁；若遇无 `session_runtime_bindings` 行的遗留会话且已持有
+    /// 有效 `vendor_session_id`，先补建/迁移绑定句柄再写入补丁，杜绝静默丢盘。
+    fn upsert_or_patch_runtime_handle_v3_state(
+        &self,
+        ctx: &ResolvedOrchestratorRuntime,
+        patch: &RuntimeHandleV3Patch,
+    ) -> Result<(), OrchestratorError> {
+        let store = self.engine.store();
+        let flow_id = ctx.flow.flow_id.as_str();
+        let rt_id = ctx.runtime_id.as_str();
+        if store
+            .update_runtime_handle_v3_state(flow_id, ORCH_SCOPE_KEY, rt_id, patch)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let pool_key = SessionPoolKey::new(flow_id, ORCH_SCOPE_KEY, rt_id);
+        let Some(vendor_sid) = ctx
+            .vendor_session_id
+            .clone()
+            .or_else(|| self.warm_pool.live_session_bound_id(&pool_key))
+        else {
+            return Ok(());
+        };
+        let now = Utc::now().to_rfc3339();
+        let synced_transcript_id = store
+            .list_transcript_items(flow_id, Some(ORCH_CHANNEL), None)?
+            .into_iter()
+            .rev()
+            .find(|item| {
+                !is_session_boundary_item(item)
+                    && !is_runtime_switch_item(item)
+                    && (item.role == "human" || item.role == "assistant")
+            })
+            .map(|item| item.id)
+            .unwrap_or(0);
+        let mut binding = store
+            .get_session_runtime_binding(flow_id, ORCH_SCOPE_KEY)?
+            .unwrap_or_else(|| SessionRuntimeBindingRecord {
+                flow_id: flow_id.to_string(),
+                scope_key: ORCH_SCOPE_KEY.to_string(),
+                active_runtime_id: Some(rt_id.to_string()),
+                active_model_id: ctx.model_id.clone(),
+                context_epoch: 1,
+                handles: BTreeMap::new(),
+                pending_handoff: None,
+                updated_at: now.clone(),
+            });
+        if binding.active_runtime_id.is_none() {
+            binding.active_runtime_id = Some(rt_id.to_string());
+        }
+        if binding.active_model_id.is_none() {
+            binding.active_model_id = ctx.model_id.clone();
+        }
+        binding
+            .handles
+            .entry(rt_id.to_string())
+            .or_insert_with(|| RuntimeHandleEntry {
+                vendor_session_id: vendor_sid,
+                synced_transcript_id,
+                model_id: ctx.model_id.clone(),
+                bound_at: now.clone(),
+                ..Default::default()
+            });
+        binding.updated_at = now;
+        store.upsert_session_runtime_binding(&binding)?;
+        let _ = store.update_runtime_handle_v3_state(flow_id, ORCH_SCOPE_KEY, rt_id, patch)?;
+        Ok(())
+    }
+
+    /// 同步 `rewind(Stage | Unrevert)` 返回变更的厂商原生 `session_id` 至绑定表与 Flow 记录，返回是否发生变更。
+    fn sync_rewound_vendor_session_id(
+        &self,
+        flow_id: &str,
+        rt_id: &str,
+        old_sid: Option<&str>,
+        new_sid: Option<&str>,
+    ) -> Result<bool, OrchestratorError> {
+        let Some(fresh_sid) = new_sid else {
+            return Ok(false);
+        };
+        if old_sid == Some(fresh_sid) {
+            return Ok(false);
+        }
+        let store = self.engine.store();
+        let now = Utc::now().to_rfc3339();
+        if let Some(mut binding) = store.get_session_runtime_binding(flow_id, ORCH_SCOPE_KEY)? {
+            if let Some(entry) = binding.handles.get_mut(rt_id) {
+                entry.vendor_session_id = fresh_sid.to_string();
+                entry.bound_at = now.clone();
+            }
+            binding.updated_at = now;
+            store.upsert_session_runtime_binding(&binding)?;
+        }
+        store.update_flow_orchestrator_session(flow_id, Some(fresh_sid))?;
+        if let Ok(Some(existing_sess)) =
+            store.latest_agent_session_for_node(flow_id, ORCH_SCOPE_KEY)
+        {
+            let _ = store.update_agent_session_vendor_id(&existing_sess.run_id, fresh_sid);
+        }
+        Ok(true)
     }
 
     /// 1. 读取指定 Flow 编排作用域的完整 Phase 3A 原生状态快照。
@@ -735,16 +948,26 @@ impl OrchestratorService {
             });
         let has_native_session = vendor_session_id.is_some() || has_live_warm;
 
-        let all_checkpoints = store.list_transcript_checkpoint_map(flow_id, Some(ORCH_CHANNEL))?;
+        // 仅在当前存在原生会话与明确活跃运行时时返回当前纪元（`/clear` 边界之后）的检查点，避免旧纪元锚点泄露
         let mut checkpoints_by_transcript = BTreeMap::new();
         let mut checkpoint_ids_by_transcript = BTreeMap::new();
-        for (tid, cp) in all_checkpoints {
-            let matches_active = active_runtime_id
-                .as_deref()
-                .is_none_or(|rt| cp.runtime_id == rt);
-            if matches_active {
-                checkpoint_ids_by_transcript.insert(tid, cp.checkpoint_id.clone());
-                checkpoints_by_transcript.insert(tid, cp);
+        if has_native_session {
+            if let Some(active_rt) = active_runtime_id.as_deref() {
+                let all_items = store.list_transcript_items(flow_id, Some(ORCH_CHANNEL), None)?;
+                let latest_boundary_id = all_items
+                    .iter()
+                    .rev()
+                    .find(|item| is_session_boundary_item(item))
+                    .map(|item| item.id);
+                let all_checkpoints =
+                    store.list_transcript_checkpoint_map(flow_id, Some(ORCH_CHANNEL))?;
+                for (tid, cp) in all_checkpoints {
+                    let in_current_epoch = latest_boundary_id.is_none_or(|bid| tid > bid);
+                    if in_current_epoch && cp.runtime_id == active_rt {
+                        checkpoint_ids_by_transcript.insert(tid, cp.checkpoint_id.clone());
+                        checkpoints_by_transcript.insert(tid, cp);
+                    }
+                }
             }
         }
 
@@ -855,25 +1078,29 @@ impl OrchestratorService {
             }
         };
 
+        let mut sub_closed = false;
         let compact_res = {
-            let compact_fut = guard
-                .handle
-                .session
-                .compact(clean_inst, InvokeOpts::default());
+            let compact_fut = tokio::time::timeout(
+                NATIVE_COMPACT_TIMEOUT,
+                guard
+                    .handle
+                    .session
+                    .compact(clean_inst, InvokeOpts::default()),
+            );
             tokio::pin!(compact_fut);
             loop {
                 tokio::select! {
                     biased;
                     res = &mut compact_fut => break res,
-                    maybe_ev = event_sub.recv() => {
+                    maybe_ev = event_sub.recv(), if !sub_closed => {
                         match maybe_ev {
                             Some(PoolSessionEvent::Event(ev)) => {
                                 handle_ev(&ev, &mut latest_usage, &mut session_ended);
                             }
-                            Some(PoolSessionEvent::Closed) => {
+                            Some(PoolSessionEvent::Closed | PoolSessionEvent::StreamError(_)) | None => {
+                                sub_closed = true;
                                 session_ended = true;
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -881,39 +1108,43 @@ impl OrchestratorService {
         };
 
         // 协作式让出执行权以排空多跳内存泵中已发送但尚未落入订阅通道的末尾事件（严禁固定 sleep）
-        for _ in 0..3 {
-            tokio::task::yield_now().await;
-            while let Ok(pooled) = event_sub.try_recv() {
-                if let PoolSessionEvent::Event(ev) = pooled {
-                    handle_ev(&ev, &mut latest_usage, &mut session_ended);
+        if !sub_closed {
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+                while let Ok(pooled) = event_sub.try_recv() {
+                    match pooled {
+                        PoolSessionEvent::Event(ev) => {
+                            handle_ev(&ev, &mut latest_usage, &mut session_ended);
+                        }
+                        PoolSessionEvent::Closed | PoolSessionEvent::StreamError(_) => {
+                            session_ended = true;
+                        }
+                    }
                 }
             }
         }
         drop(event_sub);
 
-        let evict = session_ended || guard.handle.is_stream_ended();
+        let rpc_failed = matches!(compact_res, Err(_) | Ok(Err(_)));
+        let evict = session_ended || guard.handle.is_stream_ended() || rpc_failed;
         guard.finish(evict).await;
 
         match compact_res {
-            Ok(WitResult::Ok(())) => {
+            Ok(Ok(WitResult::Ok(()))) => {
                 if let Some(snap) = latest_usage {
                     let stored = stored_context_usage_from_snapshot(&snap);
                     let patch = RuntimeHandleV3Patch {
                         context_usage: Some(Some(stored)),
                         ..Default::default()
                     };
-                    let _ = self.engine.store().update_runtime_handle_v3_state(
-                        flow_id,
-                        ORCH_SCOPE_KEY,
-                        &ctx.runtime_id,
-                        &patch,
-                    );
+                    self.upsert_or_patch_runtime_handle_v3_state(&ctx, &patch)?;
                 }
                 self.notify_flow_updated(flow_id);
                 Ok(())
             }
-            Ok(WitResult::Err(err)) => Err(OrchestratorError::Runtime(err)),
-            Err(err) => Err(OrchestratorError::Runtime(err.to_string())),
+            Ok(Ok(WitResult::Err(err))) => Err(OrchestratorError::Runtime(err)),
+            Ok(Err(err)) => Err(OrchestratorError::Runtime(err.to_string())),
+            Err(_) => Err(OrchestratorError::Runtime("原生上下文压缩超时".into())),
         }
     }
 
@@ -930,24 +1161,22 @@ impl OrchestratorService {
                 ctx.runtime_id
             )));
         }
-        let session = self.ensure_live_orchestrator_session_shared(&ctx).await?;
-        match tokio::time::timeout(
+        let lease = self.ensure_live_orchestrator_session_shared(&ctx).await?;
+        let rpc_res = tokio::time::timeout(
             NATIVE_SHORT_RPC_TIMEOUT,
-            session.set_auto_compaction(enabled, InvokeOpts::default()),
+            lease
+                .session
+                .set_auto_compaction(enabled, InvokeOpts::default()),
         )
-        .await
-        {
+        .await;
+        lease.release().await;
+        match rpc_res {
             Ok(Ok(WitResult::Ok(()))) => {
                 let patch = RuntimeHandleV3Patch {
                     auto_compaction_enabled: Some(Some(enabled)),
                     ..Default::default()
                 };
-                self.engine.store().update_runtime_handle_v3_state(
-                    flow_id,
-                    ORCH_SCOPE_KEY,
-                    &ctx.runtime_id,
-                    &patch,
-                )?;
+                self.upsert_or_patch_runtime_handle_v3_state(&ctx, &patch)?;
                 self.notify_flow_updated(flow_id);
                 Ok(())
             }
@@ -1124,25 +1353,13 @@ impl OrchestratorService {
                     staged_rewind: Some(Some(staged_state.clone())),
                     ..Default::default()
                 };
-                store.update_runtime_handle_v3_state(flow_id, ORCH_SCOPE_KEY, rt_id, &patch)?;
-                let sid_changed = new_sid
-                    .as_deref()
-                    .is_some_and(|n| old_sid.as_deref() != Some(n));
-                if let Some(ref fresh_sid) = new_sid {
-                    if sid_changed {
-                        if let Some(mut binding) =
-                            store.get_session_runtime_binding(flow_id, ORCH_SCOPE_KEY)?
-                        {
-                            if let Some(entry) = binding.handles.get_mut(rt_id) {
-                                entry.vendor_session_id = fresh_sid.clone();
-                                entry.bound_at = Utc::now().to_rfc3339();
-                            }
-                            binding.updated_at = Utc::now().to_rfc3339();
-                            store.upsert_session_runtime_binding(&binding)?;
-                        }
-                        store.update_flow_orchestrator_session(flow_id, Some(fresh_sid))?;
-                    }
-                }
+                self.upsert_or_patch_runtime_handle_v3_state(&ctx, &patch)?;
+                let sid_changed = self.sync_rewound_vendor_session_id(
+                    flow_id,
+                    rt_id,
+                    old_sid.as_deref(),
+                    new_sid.as_deref(),
+                )?;
                 let evict = sid_changed || guard.handle.is_stream_ended();
                 guard.finish(evict).await;
                 self.notify_flow_updated(flow_id);
@@ -1165,8 +1382,14 @@ impl OrchestratorService {
                     staged_rewind: Some(None),
                     ..Default::default()
                 };
-                store.update_runtime_handle_v3_state(flow_id, ORCH_SCOPE_KEY, rt_id, &patch)?;
-                let evict = guard.handle.is_stream_ended();
+                self.upsert_or_patch_runtime_handle_v3_state(&ctx, &patch)?;
+                let sid_changed = self.sync_rewound_vendor_session_id(
+                    flow_id,
+                    rt_id,
+                    old_sid.as_deref(),
+                    new_sid.as_deref(),
+                )?;
+                let evict = sid_changed || guard.handle.is_stream_ended();
                 guard.finish(evict).await;
                 self.notify_flow_updated(flow_id);
                 Ok(RewindOrchestratorOutcome {
@@ -1310,6 +1533,9 @@ impl OrchestratorService {
                         entry.synced_transcript_id = last_remaining_id;
                         entry.model_id = last_remaining_model.or(entry.model_id);
                         entry.bound_at = Utc::now().to_rfc3339();
+                        // 回退后原有未来轮次的上下文占用水位与输入 token 均已过期，必须清空避免误导界面及 70% Delta 判定
+                        entry.context_usage = None;
+                        entry.last_input_tokens = None;
                         entry.staged_rewind = None;
                         if !effective_sid.is_empty() {
                             next_binding.handles.insert(rt_id.to_string(), entry);
@@ -1324,7 +1550,7 @@ impl OrchestratorService {
                             other_tainted,
                         )
                     } else if last_remaining_rt.is_none() && new_sid.is_some() {
-                        // 回退到首轮前但运行时显式返回了新的原生会话 ID：原地刷新新句柄并清空 staged_rewind
+                        // 回退到首轮前但运行时显式返回了新的原生会话 ID：原地刷新新句柄并清空过期水位与 staged_rewind
                         let fresh_sid = new_sid.clone().unwrap_or_default();
                         let mut binding = store
                             .get_session_runtime_binding(flow_id, ORCH_SCOPE_KEY)?
@@ -1343,6 +1569,8 @@ impl OrchestratorService {
                         entry.vendor_session_id = fresh_sid.clone();
                         entry.synced_transcript_id = 0;
                         entry.bound_at = Utc::now().to_rfc3339();
+                        entry.context_usage = None;
+                        entry.last_input_tokens = None;
                         entry.staged_rewind = None;
                         binding.active_runtime_id = Some(rt_id.to_string());
                         binding.handles.insert(rt_id.to_string(), entry);
@@ -1446,16 +1674,25 @@ impl OrchestratorService {
                 && (item.role == "human" || item.role == "assistant")
         });
         let at_checkpoint = if has_later_turns {
-            self.resolve_checkpoint_for_transcript(&all_items, &target, rt_id)?
-                .map(|cp| stored_checkpoint_to_wit(&cp))
+            // 历史点分叉必须解析到有效原生锚点，绝不允许静默降级为全量分叉；
+            // 采用「在此锚点之前截断」语义的运行时取第一个后续轮次锚点，其余包含式运行时取目标轮次锚点。
+            let resolved_cp = if uses_exclusive_fork_checkpoint(rt_id, &ctx.adapter_id) {
+                self.resolve_next_turn_checkpoint(&all_items, &target, rt_id)?
+            } else {
+                self.resolve_checkpoint_for_transcript(&all_items, &target, rt_id)?
+            };
+            let cp = resolved_cp.ok_or_else(|| {
+                OrchestratorError::Runtime("该历史轮次缺少原生分叉锚点，无法按历史点分叉".into())
+            })?;
+            Some(stored_checkpoint_to_wit(&cp))
         } else {
             None
         };
 
-        let session = self.ensure_live_orchestrator_session_shared(&ctx).await?;
-        let fork_res = match tokio::time::timeout(
+        let lease = self.ensure_live_orchestrator_session_shared(&ctx).await?;
+        let fork_call = tokio::time::timeout(
             NATIVE_MEDIUM_RPC_TIMEOUT,
-            session.fork(
+            lease.session.fork(
                 ForkRequest {
                     at_checkpoint,
                     ephemeral: false,
@@ -1464,8 +1701,9 @@ impl OrchestratorService {
                 InvokeOpts::default(),
             ),
         )
-        .await
-        {
+        .await;
+        lease.release().await;
+        let fork_res = match fork_call {
             Ok(Ok(WitResult::Ok(res))) => res,
             Ok(Ok(WitResult::Err(err))) => return Err(OrchestratorError::Runtime(err)),
             Ok(Err(err)) => return Err(OrchestratorError::Runtime(err.to_string())),
@@ -1681,10 +1919,10 @@ impl OrchestratorService {
             ))),
             SideQuestionMode::Native => {
                 // 主轮次运行中也可并发直调，绝不写入主会话 DB 或广播主会话变更
-                let session = self.ensure_live_orchestrator_session_shared(&ctx).await?;
-                let res = match tokio::time::timeout(
+                let lease = self.ensure_live_orchestrator_session_shared(&ctx).await?;
+                let rpc_res = tokio::time::timeout(
                     NATIVE_SIDE_QUESTION_TIMEOUT,
-                    session.ask_side_question(
+                    lease.session.ask_side_question(
                         SideQuestionRequest {
                             question: trimmed_q.to_string(),
                             history,
@@ -1692,8 +1930,9 @@ impl OrchestratorService {
                         InvokeOpts::default(),
                     ),
                 )
-                .await
-                {
+                .await;
+                lease.release().await;
+                let res = match rpc_res {
                     Ok(Ok(WitResult::Ok(ans))) => ans,
                     Ok(Ok(WitResult::Err(err))) => return Err(OrchestratorError::Runtime(err)),
                     Ok(Err(err)) => return Err(OrchestratorError::Runtime(err.to_string())),
@@ -1713,10 +1952,10 @@ impl OrchestratorService {
                         "运行时 `{rt_id}` 声明了 ephemeral-fork 支线模式但未启用原生 fork 能力"
                     )));
                 }
-                let main_session = self.ensure_live_orchestrator_session_shared(&ctx).await?;
-                let fork_res = match tokio::time::timeout(
+                let main_lease = self.ensure_live_orchestrator_session_shared(&ctx).await?;
+                let fork_call = tokio::time::timeout(
                     NATIVE_MEDIUM_RPC_TIMEOUT,
-                    main_session.fork(
+                    main_lease.session.fork(
                         ForkRequest {
                             at_checkpoint: None,
                             ephemeral: true,
@@ -1725,8 +1964,9 @@ impl OrchestratorService {
                         InvokeOpts::default(),
                     ),
                 )
-                .await
-                {
+                .await;
+                main_lease.release().await;
+                let fork_res = match fork_call {
                     Ok(Ok(WitResult::Ok(res))) => res,
                     Ok(Ok(WitResult::Err(err))) => return Err(OrchestratorError::Runtime(err)),
                     Ok(Err(err)) => return Err(OrchestratorError::Runtime(err.to_string())),
@@ -1843,6 +2083,7 @@ impl OrchestratorService {
     }
 
     /// 7. 向支持原生跟进队列的运行时投递跟进消息（如 Pi `follow_up` / 3B OpenCode `/inbox`）。
+    /// 对 Workflow 编排会话仅允许命中已装备完整工作流物理锁的存活会话，绝不向缺物理锁的冷态暖启会话投递。
     pub async fn enqueue_native_followup(
         &self,
         flow_id: &str,
@@ -1859,13 +2100,56 @@ impl OrchestratorService {
                 ctx.runtime_id
             )));
         }
-        let session = self.ensure_live_orchestrator_session_shared(&ctx).await?;
-        match tokio::time::timeout(
+        let lease = if is_plain_chat_workflow_id(&ctx.flow.workflow_id) {
+            self.ensure_live_orchestrator_session_shared(&ctx).await?
+        } else {
+            let rt_id = ctx.runtime_id.as_str();
+            let pool_key = SessionPoolKey::new(flow_id, ORCH_SCOPE_KEY, rt_id);
+            let live_sess = if let Some((active_ref, active_rt)) =
+                self.active_runs.active_orchestrator_session(flow_id)
+            {
+                (active_rt == rt_id).then_some(active_ref.session)
+            } else {
+                None
+            };
+            let live_sess = match live_sess {
+                Some(s) => Some(s),
+                None => match self.warm_pool.live_session_for_key(&pool_key) {
+                    Some((sess, generation)) => {
+                        let alive = matches!(
+                            tokio::time::timeout(
+                                WARM_HEALTH_TIMEOUT,
+                                sess.health_check(InvokeOpts::default()),
+                            )
+                            .await,
+                            Ok(Ok(health)) if health.alive
+                        );
+                        if alive {
+                            Some(sess)
+                        } else {
+                            let _ = self.warm_pool.evict_generation(&pool_key, generation).await;
+                            None
+                        }
+                    }
+                    None => None,
+                },
+            };
+            let sess = live_sess.ok_or_else(|| {
+                OrchestratorError::Runtime(
+                    "工作流编排会话当前无存活热会话，拒绝冷态无锁投递原生跟进队列（请直接发送消息启动受物理锁保护的编排回合）".into(),
+                )
+            })?;
+            SharedSessionLease::borrowed(sess)
+        };
+        let rpc_res = tokio::time::timeout(
             NATIVE_SHORT_RPC_TIMEOUT,
-            session.enqueue_followup(message, attachments, InvokeOpts::default()),
+            lease
+                .session
+                .enqueue_followup(message, attachments, InvokeOpts::default()),
         )
-        .await
-        {
+        .await;
+        lease.release().await;
+        match rpc_res {
             Ok(Ok(WitResult::Ok(()))) => Ok(()),
             Ok(Ok(WitResult::Err(err))) => Err(OrchestratorError::Runtime(err)),
             Ok(Err(err)) => Err(OrchestratorError::Runtime(err.to_string())),
@@ -1888,13 +2172,19 @@ impl OrchestratorService {
                 ctx.runtime_id
             )));
         }
-        let session = self.ensure_live_orchestrator_session_shared(&ctx).await?;
-        match tokio::time::timeout(
+        let lease = self.ensure_live_orchestrator_session_shared(&ctx).await?;
+        let rpc_res = tokio::time::timeout(
             NATIVE_SHORT_RPC_TIMEOUT,
-            session.configure_queue(steering_mode, followup_mode, clear, InvokeOpts::default()),
+            lease.session.configure_queue(
+                steering_mode,
+                followup_mode,
+                clear,
+                InvokeOpts::default(),
+            ),
         )
-        .await
-        {
+        .await;
+        lease.release().await;
+        match rpc_res {
             Ok(Ok(WitResult::Ok(()))) => {
                 if steering_mode.is_some() || followup_mode.is_some() {
                     let patch = RuntimeHandleV3Patch {
@@ -1904,12 +2194,7 @@ impl OrchestratorService {
                             .map(|m| Some(queue_delivery_mode_str(m).to_string())),
                         ..Default::default()
                     };
-                    self.engine.store().update_runtime_handle_v3_state(
-                        flow_id,
-                        ORCH_SCOPE_KEY,
-                        &ctx.runtime_id,
-                        &patch,
-                    )?;
+                    self.upsert_or_patch_runtime_handle_v3_state(&ctx, &patch)?;
                 }
                 self.notify_flow_updated(flow_id);
                 Ok(())
@@ -1968,6 +2253,51 @@ impl OrchestratorService {
             }
         }
         Ok(diffs)
+    }
+
+    /// 查找 `target_transcript_id` 之后同一纪元内第一个后续轮次的当前运行时原生检查点。
+    /// 用于「在此锚点之前截断」（exclusive）语义的运行时（Codex / Agy / OpenCode）按历史点分叉。
+    fn resolve_next_turn_checkpoint(
+        &self,
+        all_items: &[TranscriptItemRecord],
+        target: &TranscriptItemRecord,
+        runtime_id: &str,
+    ) -> Result<Option<StoredNativeCheckpoint>, OrchestratorError> {
+        let store = self.engine.store();
+        let Some(pos) = all_items.iter().position(|item| item.id == target.id) else {
+            return Ok(None);
+        };
+        let mut iter = all_items[pos + 1..].iter().peekable();
+        if target.role == "human" {
+            while let Some(item) = iter.peek() {
+                if is_session_boundary_item(item) || item.role == "human" {
+                    break;
+                }
+                iter.next();
+            }
+        }
+        let mut in_next_turn = false;
+        let mut next_turn_started_with_human = false;
+        for item in iter {
+            if is_session_boundary_item(item) {
+                break;
+            }
+            if is_runtime_switch_item(item) || (item.role != "human" && item.role != "assistant") {
+                continue;
+            }
+            if !in_next_turn {
+                in_next_turn = true;
+                next_turn_started_with_human = item.role == "human";
+            } else if item.role == "human" || !next_turn_started_with_human {
+                break;
+            }
+            if let Some(cp) = store.get_transcript_native_checkpoint(item.id)? {
+                if cp.runtime_id == runtime_id {
+                    return Ok(Some(cp));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// 查找指定对话记录对应的当前运行时原生检查点；若目标为助手记录且自身缺失锚点，则向同轮紧邻的前置 `human` 记录回查。

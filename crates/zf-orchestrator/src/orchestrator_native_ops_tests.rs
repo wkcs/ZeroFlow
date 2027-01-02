@@ -24,7 +24,7 @@ use zf_contracts::zeroflow_runtime::types::{
 };
 use zf_engine::WorkflowEngine;
 use zf_host::{RunTokenSigner, StaticPlugin, ZeroFlowZpfHost};
-use zf_store::{FlowRecord, RuntimeConfigRecord, Store, WorkspaceRecord};
+use zf_store::{FlowRecord, NewTranscriptItem, RuntimeConfigRecord, Store, WorkspaceRecord};
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
 use zpf_sdk::{Call, HostContext, Plugin, Reply};
@@ -96,6 +96,9 @@ struct StubBehavior {
     compact_calls: Vec<RecordedCompactCall>,
     compact_events: Vec<AgentEvent>,
     compact_result: Result<(), String>,
+    compact_close_stream_before_return: bool,
+    compact_stream_closed: Option<Arc<Notify>>,
+    compact_delay_release: Option<Arc<Notify>>,
     auto_compaction_calls: Vec<bool>,
     rewind_calls: Vec<RewindRequest>,
     rewind_results: VecDeque<Result<RewindResult, String>>,
@@ -119,6 +122,9 @@ impl Default for StubBehavior {
             compact_calls: Vec::new(),
             compact_events: Vec::new(),
             compact_result: Ok(()),
+            compact_close_stream_before_return: false,
+            compact_stream_closed: None,
+            compact_delay_release: None,
             auto_compaction_calls: Vec::new(),
             rewind_calls: Vec::new(),
             rewind_results: VecDeque::new(),
@@ -146,7 +152,7 @@ fn native_ops_registry() -> &'static StdMutex<HashMap<String, Arc<StdMutex<StubB
 struct NativeOpsSession {
     state: Arc<StdMutex<StubBehavior>>,
     is_ephemeral: bool,
-    event_tx: mpsc::UnboundedSender<AgentEvent>,
+    event_tx: StdMutex<Option<mpsc::UnboundedSender<AgentEvent>>>,
     event_rx: StdMutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
     turn_seq: AtomicU64,
 }
@@ -157,10 +163,24 @@ impl NativeOpsSession {
         Self {
             state,
             is_ephemeral,
-            event_tx: tx,
+            event_tx: StdMutex::new(Some(tx)),
             event_rx: StdMutex::new(Some(rx)),
             turn_seq: AtomicU64::new(1),
         }
+    }
+
+    fn current_tx(&self) -> Option<mpsc::UnboundedSender<AgentEvent>> {
+        self.event_tx.lock().unwrap().clone()
+    }
+
+    fn send_event(&self, ev: AgentEvent) {
+        if let Some(tx) = self.current_tx() {
+            let _ = tx.send(ev);
+        }
+    }
+
+    fn close_event_stream(&self) {
+        let _ = self.event_tx.lock().unwrap().take();
     }
 }
 
@@ -205,7 +225,9 @@ impl AgentSessionResource for NativeOpsSession {
             st.started_turns.push(turn);
             st.turn_scripts.pop_front()
         };
-        let tx = self.event_tx.clone();
+        let Some(tx) = self.current_tx() else {
+            return Ok(WitResult::Err("事件流已关闭".into()));
+        };
         let tid = turn_id.clone();
         match script {
             Some(TurnScript::Auto {
@@ -301,7 +323,7 @@ impl AgentSessionResource for NativeOpsSession {
         turn_id: String,
         _force: bool,
     ) -> zpf_sdk::Result<WitResult<(), String>> {
-        let _ = self.event_tx.send(AgentEvent::TurnFailed(TurnTerminalEvent {
+        self.send_event(AgentEvent::TurnFailed(TurnTerminalEvent {
             turn_id,
             summary: None,
             error: Some("interrupted".into()),
@@ -334,13 +356,28 @@ impl AgentSessionResource for NativeOpsSession {
     }
 
     async fn compact(&self, instructions: Option<String>) -> zpf_sdk::Result<WitResult<(), String>> {
-        let (events, result) = {
+        let (events, result, close_early, stream_closed, delay_release) = {
             let mut st = self.state.lock().unwrap();
             st.compact_calls.push(RecordedCompactCall { instructions });
-            (st.compact_events.clone(), st.compact_result.clone())
+            (
+                st.compact_events.clone(),
+                st.compact_result.clone(),
+                st.compact_close_stream_before_return,
+                st.compact_stream_closed.clone(),
+                st.compact_delay_release.clone(),
+            )
         };
         for ev in events {
-            let _ = self.event_tx.send(ev);
+            self.send_event(ev);
+        }
+        if close_early {
+            self.close_event_stream();
+            if let Some(notify) = stream_closed {
+                notify.notify_one();
+            }
+        }
+        if let Some(release) = delay_release {
+            release.notified().await;
         }
         Ok(match result {
             Ok(()) => WitResult::Ok(()),
@@ -957,8 +994,10 @@ async fn bridge_forwards_context_usage_turn_diff_compaction_and_persists_checkpo
     assert_eq!(merged_diffs[1].turn_id, "turn-live-cumulative");
     assert!(merged_diffs[1].is_cumulative);
 
-    // 4. 验证 Workflow 编排对话同样完整落盘 ContextUsage / TurnDiff / CheckpointRecorded
+    // 4. 验证 Workflow 编排对话同样完整落盘 ContextUsage / TurnDiff（含空 turn_id 与实时 delta 一致归一化）/ CheckpointRecorded
     let wf_h = setup_harness(false, base_caps_json()).await;
+    let wf_deltas: Arc<StdMutex<Vec<AgentStreamDelta>>> = Arc::new(StdMutex::new(Vec::new()));
+    let wf_deltas_cb = Arc::clone(&wf_deltas);
     wf_h.state.lock().unwrap().turn_scripts.push_back(TurnScript::Auto {
         session_id: "sid-wf-bridge-1".into(),
         events: vec![
@@ -979,7 +1018,7 @@ async fn bridge_forwards_context_usage_turn_diff_compaction_and_persists_checkpo
                 breakdown_json: None,
             }),
             AgentEvent::TurnDiff(TurnDiffEvent {
-                turn_id: "turn-wf-1".into(),
+                turn_id: String::new(),
                 unified_diff: Some("+wf".into()),
                 files: vec![],
                 is_cumulative: false,
@@ -988,13 +1027,36 @@ async fn bridge_forwards_context_usage_turn_diff_compaction_and_persists_checkpo
         reply: "工作流事件落盘完成".into(),
     });
     wf_h.orch
-        .chat_with_orchestrator(&wf_h.flow_id, "检查工作流事件落盘")
+        .chat_with_orchestrator_opts(
+            &wf_h.flow_id,
+            "检查工作流事件落盘",
+            None,
+            None,
+            None,
+            Some(Arc::new(move |d| wf_deltas_cb.lock().unwrap().push(d))),
+        )
         .await
         .unwrap();
     let wf_v3 = wf_h.orch.get_flow_runtime_v3_state(&wf_h.flow_id).unwrap();
     assert_eq!(wf_v3.context_usage.map(|u| u.used_tokens), Some(9_800));
     assert!(!wf_v3.checkpoint_ids_by_transcript.is_empty());
-    assert_eq!(wf_h.orch.get_session_turn_diffs(&wf_h.flow_id).await.unwrap().len(), 1);
+    let wf_diffs = wf_h.orch.get_session_turn_diffs(&wf_h.flow_id).await.unwrap();
+    assert_eq!(wf_diffs.len(), 1);
+    let wf_diff_delta = wf_deltas
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|d| d.role == "turn_diff")
+        .cloned()
+        .expect("Workflow 空 turn_id 的 TurnDiff 必须发出实时 delta");
+    let wf_diff_delta_val: serde_json::Value =
+        serde_json::from_str(&wf_diff_delta.content).unwrap();
+    assert_eq!(
+        wf_diff_delta_val["turn_id"].as_str(),
+        Some(wf_diffs[0].turn_id.as_str()),
+        "实时 turn_diff delta 与落盘 turn_diffs.turn_id 必须完全一致"
+    );
+    assert_eq!(wf_diffs[0].turn_id, "turn-1");
 }
 
 #[tokio::test]
@@ -1287,14 +1349,24 @@ async fn rewind_history_and_files_supports_apply_and_staged_flow() {
     for idx in 1..=2 {
         h.state.lock().unwrap().turn_scripts.push_back(TurnScript::Auto {
             session_id: "sid-files-1".into(),
-            events: vec![AgentEvent::CheckpointRecorded(CheckpointRef {
-                checkpoint_id: format!("cp-f-{idx}"),
-                turn_id: format!("turn-{idx}"),
-                user_message_id: Some(format!("umsg-{idx}")),
-                fingerprint: None,
-                occurrence: None,
-                includes_files: true,
-            })],
+            events: vec![
+                AgentEvent::CheckpointRecorded(CheckpointRef {
+                    checkpoint_id: format!("cp-f-{idx}"),
+                    turn_id: format!("turn-{idx}"),
+                    user_message_id: Some(format!("umsg-{idx}")),
+                    fingerprint: None,
+                    occurrence: None,
+                    includes_files: true,
+                }),
+                AgentEvent::ContextUsage(ContextUsageSnapshot {
+                    used_tokens: idx * 25_000,
+                    context_window: 200_000,
+                    auto_compact_window: Some(160_000),
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    breakdown_json: None,
+                }),
+            ],
             reply: format!("文件答复 {idx}"),
         });
         h.orch
@@ -1350,13 +1422,13 @@ async fn rewind_history_and_files_supports_apply_and_staged_flow() {
         Some(t2_human_id)
     );
 
-    // 2. Unrevert：清除 staged_rewind，不删 transcript
+    // 2. Unrevert：清除 staged_rewind，不删 transcript；若返回 new_session_id 必须同步更新 binding/flow 并驱逐旧热槽
     h.state
         .lock()
         .unwrap()
         .rewind_results
         .push_back(Ok(RewindResult {
-            new_session_id: None,
+            new_session_id: Some("sid-files-unrev-2".into()),
             files_reverted: false,
             staged: false,
             reverted_files: Vec::new(),
@@ -1369,12 +1441,18 @@ async fn rewind_history_and_files_supports_apply_and_staged_flow() {
         .unwrap();
     assert!(!unrev.staged);
     assert_eq!(unrev.deleted_transcript_count, 0);
-    assert!(h
-        .orch
-        .get_flow_runtime_v3_state(&h.flow_id)
-        .unwrap()
-        .staged_rewind
-        .is_none());
+    assert_eq!(unrev.new_session_id.as_deref(), Some("sid-files-unrev-2"));
+    let v3_unrev = h.orch.get_flow_runtime_v3_state(&h.flow_id).unwrap();
+    assert!(v3_unrev.staged_rewind.is_none());
+    assert_eq!(v3_unrev.vendor_session_id.as_deref(), Some("sid-files-unrev-2"));
+    assert_eq!(
+        h.store.get_flow(&h.flow_id).unwrap().orchestrator_session_id.as_deref(),
+        Some("sid-files-unrev-2")
+    );
+    assert!(
+        h.orch.warm_pool.live_sessions_for_flow(&h.flow_id).is_empty(),
+        "Unrevert 返回变更的 new_session_id 后必须驱逐旧热池槽位"
+    );
 
     // 3. 再次 Stage -> Commit：正式裁剪第 2 轮 transcript 并清 staged_rewind
     h.state
@@ -1411,12 +1489,25 @@ async fn rewind_history_and_files_supports_apply_and_staged_flow() {
         .unwrap();
     assert!(!committed.staged);
     assert_eq!(committed.deleted_transcript_count, 2);
-    assert!(h
-        .orch
-        .get_flow_runtime_v3_state(&h.flow_id)
+    let v3_committed = h.orch.get_flow_runtime_v3_state(&h.flow_id).unwrap();
+    assert!(v3_committed.staged_rewind.is_none());
+    assert!(
+        v3_committed.context_usage.is_none(),
+        "同运行时回退成功后必须清空回退前遗留的过期 context_usage"
+    );
+    let committed_handle = h
+        .store
+        .get_session_runtime_binding(&h.flow_id, "_orchestrator")
         .unwrap()
-        .staged_rewind
-        .is_none());
+        .unwrap()
+        .handles
+        .get("native-ops-v3")
+        .cloned()
+        .unwrap();
+    assert!(
+        committed_handle.last_input_tokens.is_none(),
+        "同运行时回退成功后必须清空过期 last_input_tokens"
+    );
     assert_eq!(
         h.store
             .list_transcript_items(&h.flow_id, Some("orchestrator"), None)
@@ -1901,4 +1992,367 @@ async fn native_followup_queue_and_auto_compaction_validate_caps_and_persist() {
     );
     assert!(st.queue_config_calls[0].clear);
     assert_eq!(st.auto_compaction_calls, vec![false, true]);
+}
+
+#[tokio::test]
+async fn compact_handles_early_closed_event_stream_without_busy_loop() {
+    let h = setup_harness(true, base_caps_json()).await;
+    h.state.lock().unwrap().turn_scripts.push_back(TurnScript::Auto {
+        session_id: "sid-compact-early-close".into(),
+        events: Vec::new(),
+        reply: "就绪".into(),
+    });
+    h.orch
+        .chat_with_plain_runtime(&h.flow_id, "初始化", &[], Some("native-ops-v3"), None, None, None)
+        .await
+        .unwrap();
+
+    let stream_closed = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    {
+        let mut st = h.state.lock().unwrap();
+        st.compact_close_stream_before_return = true;
+        st.compact_stream_closed = Some(Arc::clone(&stream_closed));
+        st.compact_delay_release = Some(Arc::clone(&release));
+    }
+
+    let orch_bg = h.orch.clone();
+    let fid_bg = h.flow_id.clone();
+    let compact_task = tokio::spawn(async move { orch_bg.compact_orchestrator_session(&fid_bg, None).await });
+
+    // 等待底层事件流先于 compact 返回关闭；若存在 select! 忙循环将在单线程运行时上直接饿死并超时
+    tokio::time::timeout(Duration::from_secs(3), stream_closed.notified())
+        .await
+        .expect("compact 应触发事件流早关");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    release.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(3), compact_task)
+        .await
+        .expect("事件流提前关闭后 compact 不得忙等死循环")
+        .unwrap()
+        .expect("compact 应正常完成返回 Ok");
+    assert!(
+        h.orch.warm_pool.live_sessions_for_flow(&h.flow_id).is_empty(),
+        "事件流提前关闭后必须驱逐损坏的热池槽位"
+    );
+}
+
+#[tokio::test]
+async fn fork_rejects_missing_historical_checkpoint_and_aligns_exclusive_anchors() {
+    // 1. 历史轮次缺少原生锚点时必须强拒，绝不静默降级传 at_checkpoint=None
+    let h_no_cp = setup_harness(true, base_caps_json()).await;
+    for idx in 1..=2 {
+        h_no_cp.state.lock().unwrap().turn_scripts.push_back(TurnScript::Auto {
+            session_id: "sid-no-cp".into(),
+            events: Vec::new(),
+            reply: format!("无锚点回复 {idx}"),
+        });
+        h_no_cp
+            .orch
+            .chat_with_plain_runtime(
+                &h_no_cp.flow_id,
+                &format!("无锚点提问 {idx}"),
+                &[],
+                Some("native-ops-v3"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let items_no_cp = h_no_cp
+        .store
+        .list_transcript_items(&h_no_cp.flow_id, Some("orchestrator"), None)
+        .unwrap();
+    let err = h_no_cp
+        .orch
+        .fork_orchestrator_turn_v3(&h_no_cp.flow_id, items_no_cp[1].id, None)
+        .await
+        .expect_err("存在后续轮次且缺锚点时必须强拒");
+    assert!(err.to_string().contains("缺少原生分叉锚点"));
+    assert!(h_no_cp.state.lock().unwrap().fork_calls.is_empty());
+
+    // 处于最新轮次时允许 at_checkpoint=None 全量分叉
+    let latest_fork = h_no_cp
+        .orch
+        .fork_orchestrator_turn_v3(&h_no_cp.flow_id, items_no_cp[3].id, None)
+        .await
+        .expect("最新轮次无后续回合时应允许全量分叉");
+    assert_eq!(latest_fork.copied_transcript_count, 4);
+    assert!(h_no_cp.state.lock().unwrap().fork_calls[0].at_checkpoint.is_none());
+
+    // 2. Codex / Agy / OpenCode 等 exclusive 锚点运行时历史分叉须传「第一个后续轮次」检查点
+    let h = setup_harness(true, base_caps_json()).await;
+    for idx in 1..=2 {
+        h.state.lock().unwrap().turn_scripts.push_back(TurnScript::Auto {
+            session_id: "sid-excl-src".into(),
+            events: vec![AgentEvent::CheckpointRecorded(CheckpointRef {
+                checkpoint_id: format!("cp-excl-{idx}"),
+                turn_id: format!("turn-{idx}"),
+                user_message_id: Some(format!("umsg-{idx}")),
+                fingerprint: None,
+                occurrence: None,
+                includes_files: false,
+            })],
+            reply: format!("回复 {idx}"),
+        });
+        h.orch
+            .chat_with_plain_runtime(
+                &h.flow_id,
+                &format!("提问 {idx}"),
+                &[],
+                Some("native-ops-v3"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let items = h
+        .store
+        .list_transcript_items(&h.flow_id, Some("orchestrator"), None)
+        .unwrap();
+    let t1_assistant_id = items[1].id;
+
+    for adapter_name in ["codex", "agy", "opencode"] {
+        let mut cfg = h.store.get_runtime_config("native-ops-v3").unwrap().unwrap();
+        cfg.adapter_id = adapter_name.into();
+        h.store.upsert_runtime_config(&cfg).unwrap();
+        h.orch
+            .fork_orchestrator_turn_v3(&h.flow_id, t1_assistant_id, None)
+            .await
+            .unwrap();
+        let st = h.state.lock().unwrap();
+        let last_cp = st
+            .fork_calls
+            .last()
+            .and_then(|f| f.at_checkpoint.as_ref())
+            .map(|c| c.checkpoint_id.as_str());
+        assert_eq!(
+            last_cp,
+            Some("cp-excl-2"),
+            "{adapter_name} 按第 1 轮历史点分叉必须传第 2 轮锚点以保留 id <= target"
+        );
+    }
+
+    // 追加第 3 轮（无原生锚点）后按第 2 轮历史点分叉：exclusive 运行时必须因后续轮次缺锚点而强拒
+    h.state.lock().unwrap().turn_scripts.push_back(TurnScript::Auto {
+        session_id: "sid-excl-src".into(),
+        events: Vec::new(),
+        reply: "无锚点第 3 轮".into(),
+    });
+    h.orch
+        .chat_with_plain_runtime(&h.flow_id, "提问 3", &[], Some("native-ops-v3"), None, None, None)
+        .await
+        .unwrap();
+    let t2_assistant_id = items[3].id;
+    let err_missing_next = h
+        .orch
+        .fork_orchestrator_turn_v3(&h.flow_id, t2_assistant_id, None)
+        .await
+        .expect_err("exclusive 运行时后续轮次缺锚点时必须强拒");
+    assert!(err_missing_next.to_string().contains("缺少原生分叉锚点"));
+}
+
+#[tokio::test]
+async fn get_flow_runtime_v3_state_isolates_checkpoints_across_clear_boundary() {
+    let h = setup_harness(true, base_caps_json()).await;
+    h.state.lock().unwrap().turn_scripts.push_back(TurnScript::Auto {
+        session_id: "sid-epoch-1".into(),
+        events: vec![AgentEvent::CheckpointRecorded(CheckpointRef {
+            checkpoint_id: "cp-epoch-1".into(),
+            turn_id: "turn-1".into(),
+            user_message_id: None,
+            fingerprint: None,
+            occurrence: None,
+            includes_files: false,
+        })],
+        reply: "纪元 1 回复".into(),
+    });
+    h.orch
+        .chat_with_plain_runtime(&h.flow_id, "纪元 1 问题", &[], Some("native-ops-v3"), None, None, None)
+        .await
+        .unwrap();
+    let before_clear = h.orch.get_flow_runtime_v3_state(&h.flow_id).unwrap();
+    assert!(!before_clear.checkpoint_ids_by_transcript.is_empty());
+    assert!(before_clear
+        .checkpoint_ids_by_transcript
+        .values()
+        .all(|v| v == "cp-epoch-1"));
+
+    // `/clear` 后无原生会话，检查点映射必须为空（不得泄露旧纪元锚点）
+    let boundary = h.orch.clear_orchestrator_session(&h.flow_id).await.unwrap();
+    let after_clear = h.orch.get_flow_runtime_v3_state(&h.flow_id).unwrap();
+    assert!(!after_clear.has_native_session);
+    assert!(after_clear.checkpoint_ids_by_transcript.is_empty());
+    assert!(after_clear.checkpoints_by_transcript.is_empty());
+
+    // 新纪元对话后仅返回新纪元检查点（全部 tid > boundary.id 且无 cp-epoch-1）
+    h.state.lock().unwrap().turn_scripts.push_back(TurnScript::Auto {
+        session_id: "sid-epoch-2".into(),
+        events: vec![AgentEvent::CheckpointRecorded(CheckpointRef {
+            checkpoint_id: "cp-epoch-2".into(),
+            turn_id: "turn-2".into(),
+            user_message_id: None,
+            fingerprint: None,
+            occurrence: None,
+            includes_files: false,
+        })],
+        reply: "纪元 2 回复".into(),
+    });
+    h.orch
+        .chat_with_plain_runtime(&h.flow_id, "纪元 2 问题", &[], Some("native-ops-v3"), None, None, None)
+        .await
+        .unwrap();
+    let after_new_turn = h.orch.get_flow_runtime_v3_state(&h.flow_id).unwrap();
+    assert!(after_new_turn.has_native_session);
+    assert!(!after_new_turn.checkpoint_ids_by_transcript.is_empty());
+    assert!(after_new_turn
+        .checkpoint_ids_by_transcript
+        .iter()
+        .all(|(&tid, cp_id)| tid > boundary.id && cp_id == "cp-epoch-2"));
+}
+
+#[tokio::test]
+async fn legacy_session_without_binding_row_migrates_and_persists_v3_state() {
+    let h = setup_harness(true, base_caps_json()).await;
+    // 模拟仅持有 flows.orchestrator_session_id 且无 session_runtime_bindings 行的存量遗留会话
+    h.store
+        .update_flow_orchestrator_session(&h.flow_id, Some("sid-legacy-42"))
+        .unwrap();
+    h.store
+        .append_transcript_item(&NewTranscriptItem {
+            flow_id: &h.flow_id,
+            channel: "orchestrator",
+            node_key: None,
+            attempt: 1,
+            role: "human",
+            runtime_id: None,
+            model_id: None,
+            content: "旧版提问",
+            metadata: serde_json::json!({}),
+        })
+        .unwrap();
+    h.store
+        .append_transcript_item(&NewTranscriptItem {
+            flow_id: &h.flow_id,
+            channel: "orchestrator",
+            node_key: None,
+            attempt: 1,
+            role: "assistant",
+            runtime_id: Some("native-ops-v3"),
+            model_id: Some("test-model"),
+            content: "旧版回复",
+            metadata: serde_json::json!({}),
+        })
+        .unwrap();
+    assert!(h
+        .store
+        .get_session_runtime_binding(&h.flow_id, "_orchestrator")
+        .unwrap()
+        .is_none());
+
+    h.orch
+        .set_orchestrator_auto_compaction(&h.flow_id, false)
+        .await
+        .unwrap();
+    h.orch
+        .configure_native_queue(
+            &h.flow_id,
+            Some(QueueDeliveryMode::All),
+            Some(QueueDeliveryMode::OneAtATime),
+            false,
+        )
+        .await
+        .unwrap();
+    h.state.lock().unwrap().compact_events = vec![AgentEvent::ContextUsage(ContextUsageSnapshot {
+        used_tokens: 7_700,
+        context_window: 200_000,
+        auto_compact_window: Some(150_000),
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        breakdown_json: None,
+    })];
+    h.orch
+        .compact_orchestrator_session(&h.flow_id, None)
+        .await
+        .unwrap();
+
+    let v3 = h.orch.get_flow_runtime_v3_state(&h.flow_id).unwrap();
+    assert_eq!(v3.vendor_session_id.as_deref(), Some("sid-legacy-42"));
+    assert_eq!(v3.auto_compaction_enabled, Some(false));
+    assert_eq!(v3.queue_modes.steering_mode.as_deref(), Some("all"));
+    assert_eq!(v3.queue_modes.followup_mode.as_deref(), Some("one-at-a-time"));
+    assert_eq!(v3.context_usage.map(|u| u.used_tokens), Some(7_700));
+    let binding = h
+        .store
+        .get_session_runtime_binding(&h.flow_id, "_orchestrator")
+        .unwrap()
+        .expect("遗留会话写入 V3 状态后必须自动补建 session_runtime_bindings");
+    assert_eq!(
+        binding.handles.get("native-ops-v3").unwrap().vendor_session_id,
+        "sid-legacy-42"
+    );
+}
+
+#[tokio::test]
+async fn workflow_cold_warmup_enforces_readonly_policy_and_blocks_cold_followup() {
+    let wf_h = setup_harness(false, base_caps_json()).await;
+    wf_h.state.lock().unwrap().turn_scripts.push_back(TurnScript::Auto {
+        session_id: "sid-wf-lock".into(),
+        events: Vec::new(),
+        reply: "工作流已就绪".into(),
+    });
+    let wf_reply = wf_h
+        .orch
+        .chat_with_orchestrator(&wf_h.flow_id, "初始化工作流会话")
+        .await
+        .unwrap();
+    // 驱逐热池，使工作流编排会话回到冷态
+    wf_h.orch.warm_pool.close_all().await;
+    let specs_before = wf_h.state.lock().unwrap().opened_specs.len();
+
+    // 1. Workflow 冷态 compact：只读无工具物理锁且用毕立即驱逐，不留存热池
+    wf_h.orch
+        .compact_orchestrator_session(&wf_h.flow_id, None)
+        .await
+        .unwrap();
+    assert!(wf_h.orch.warm_pool.live_sessions_for_flow(&wf_h.flow_id).is_empty());
+
+    // 2. Workflow 冷态 fork：临时只读会话不入热池且关闭回收
+    wf_h.orch
+        .fork_orchestrator_turn_v3(&wf_h.flow_id, wf_reply.id, None)
+        .await
+        .unwrap();
+    assert!(wf_h.orch.warm_pool.live_sessions_for_flow(&wf_h.flow_id).is_empty());
+
+    // 3. Workflow 冷态 enqueue_native_followup：绝不在缺工作流物理锁的冷态会话上放行
+    let err = wf_h
+        .orch
+        .enqueue_native_followup(&wf_h.flow_id, "冷态投递".into(), Vec::new())
+        .await
+        .expect_err("冷态 Workflow 不得无锁放行原生跟进队列");
+    assert!(err.to_string().contains("无存活热会话"));
+
+    let st = wf_h.state.lock().unwrap();
+    assert!(st.followup_calls.is_empty());
+    assert_eq!(st.opened_specs.len(), specs_before + 2);
+    for spec in &st.opened_specs[specs_before..] {
+        assert!(!spec.tool_policy.allow_shell);
+        assert!(!spec.tool_policy.allow_file_write);
+        assert!(spec.tool_policy.allowed_tools.is_empty());
+        assert_eq!(spec.tool_policy.disallowed_tools, vec!["*".to_string()]);
+        assert!(spec.mcp_servers.is_empty());
+        assert!(spec.hooks.is_empty());
+        assert!(spec.permission_mode.is_none());
+    }
+    assert!(
+        st.closed_ephemeral_sessions >= 2,
+        "Workflow 冷态控制会话用毕必须立即关闭回收"
+    );
 }
