@@ -392,6 +392,7 @@ async fn acp_v3_warm_session_reuses_pid_across_turns() {
             launched_with_restart_only_mode: None,
             effort_requires_restart_if_unsupported_live: false,
             resource_guard: None,
+            dialect: Default::default(),
         };
 
         let warm = AcpWarmSession::open(cfg)
@@ -516,6 +517,7 @@ async fn acp_v3_live_permission_zero_pollution_never_sends_allow_always() {
             launched_with_restart_only_mode: None,
             effort_requires_restart_if_unsupported_live: false,
             resource_guard: None,
+            dialect: Default::default(),
         };
 
         let warm = AcpWarmSession::open(cfg).await.expect("open 必须成功");
@@ -660,6 +662,7 @@ async fn acp_v3_subagent_update_parked_nested_provisional_and_commands_update() 
             launched_with_restart_only_mode: None,
             effort_requires_restart_if_unsupported_live: false,
             resource_guard: None,
+            dialect: Default::default(),
         };
 
         let warm = AcpWarmSession::open(cfg).await.expect("open 必须成功");
@@ -809,6 +812,7 @@ async fn acp_v3_native_modes_fallback_and_update_options_contract() {
             launched_with_restart_only_mode: None,
             effort_requires_restart_if_unsupported_live: false,
             resource_guard: None,
+            dialect: Default::default(),
         };
         let warm = AcpWarmSession::open(cfg).await.expect("open 必须成功");
         let modes = warm.permission_modes().await;
@@ -980,6 +984,7 @@ async fn acp_v3_native_modes_fallback_and_update_options_contract() {
             launched_with_restart_only_mode: None,
             effort_requires_restart_if_unsupported_live: false,
             resource_guard: None,
+            dialect: Default::default(),
         };
         let warm_fb = AcpWarmSession::open(cfg_fallback).await.expect("open 必须成功");
         let fb_modes = warm_fb.permission_modes().await;
@@ -1132,6 +1137,7 @@ async fn acp_v3_two_stage_interrupt_and_full_contract_suite() {
                     launched_with_restart_only_mode: None,
                     effort_requires_restart_if_unsupported_live: false,
                     resource_guard: None,
+            dialect: Default::default(),
                 };
                 match AcpWarmSession::open(cfg).await {
                     Ok(s) => Ok(zpf_codec::WitResult::Ok(AgentSession::local(s))),
@@ -1244,6 +1250,7 @@ async fn acp_v3_force_interrupt_and_descendant_background_work_detection() {
             launched_with_restart_only_mode: None,
             effort_requires_restart_if_unsupported_live: false,
             resource_guard: None,
+            dialect: Default::default(),
         };
         let mk_turn = |prompt: &str| TurnRequest {
             prompt: prompt.into(),
@@ -1427,6 +1434,7 @@ for line in sys.stdin:
             launched_with_restart_only_mode: None,
             effort_requires_restart_if_unsupported_live: false,
             resource_guard: None,
+            dialect: Default::default(),
         };
 
         let warm = AcpWarmSession::open(cfg).await.expect("open 必须成功");
@@ -1596,6 +1604,7 @@ for line in sys.stdin:
             launched_with_restart_only_mode: None,
             effort_requires_restart_if_unsupported_live: false,
             resource_guard: None,
+            dialect: Default::default(),
         };
 
         // 1. permission_mode=None 且服务端默认返回 rank=4（yolo）时，必须主动收敛至安全默认模式 default
@@ -1785,6 +1794,7 @@ for line in sys.stdin:
             launched_with_restart_only_mode: None,
             effort_requires_restart_if_unsupported_live: false,
             resource_guard: None,
+            dialect: Default::default(),
         };
 
         let warm = AcpWarmSession::open(cfg).await.expect("open 必须成功");
@@ -2303,6 +2313,7 @@ for line in sys.stdin:
             launched_with_restart_only_mode: None,
             effort_requires_restart_if_unsupported_live: true,
             resource_guard: None,
+            dialect: Default::default(),
         };
 
         // 1. 支持默认档时 clear_reasoning_effort=true 实时重置并返回 AppliedLive。

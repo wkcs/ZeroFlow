@@ -478,6 +478,7 @@ impl Adapter for DshRuntimeImpl {
             launched_with_restart_only_mode: None,
             effort_requires_restart_if_unsupported_live: false,
             resource_guard: Some(Box::new(fallback_stage)),
+            dialect: Default::default(),
         };
 
         match AcpWarmSession::open(cfg).await {

@@ -13,12 +13,12 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, ContextUsageSnapshot, ForkRequest, ForkResult, InteractionMode,
-    McpServerSpec, McpTransport, OptionPatch, OptionUpdateOutcome, OptionValue,
-    PermissionEnforcement, PermissionModeDescriptor, PermissionReply, PermissionReplyDecision,
-    QueueDeliveryMode, RewindRequest, RewindResult, SessionHealth, SideQuestionRequest,
-    SideQuestionResult, TextChunkEvent, TokenUsage, ToolFinishedEvent, ToolPolicySpec,
-    ToolStartedEvent, TurnDiffEvent, TurnRequest, TurnTerminalEvent,
+    AgentEvent, AttachmentItem, ForkRequest, ForkResult, InteractionMode, McpServerSpec,
+    McpTransport, OptionPatch, OptionUpdateOutcome, OptionValue, PermissionEnforcement,
+    PermissionModeDescriptor, PermissionReply, PermissionReplyDecision, QueueDeliveryMode,
+    RewindRequest, RewindResult, SessionHealth, SideQuestionRequest, SideQuestionResult,
+    TextChunkEvent, ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent, TurnDiffEvent,
+    TurnRequest, TurnTerminalEvent,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -35,6 +35,10 @@ use crate::acp_modes::{
     has_native_modes_block, resolve_acp_permission_modes_with_fallback,
 };
 use crate::acp_subagent::{parse_available_commands_update, AcpSubagentTracker};
+use crate::acp_v3_native::{
+    extract_acp_usage_update, extract_legacy_context_usage, extract_legacy_usage_update,
+    has_compact_slash_command, AcpDialectHooks, MessageFingerprintTracker, TurnDiffAccumulator,
+};
 use crate::proc::{configure_isolated_command, kill_process_tree, process_group_has_descendants};
 
 /// 打开长驻 ACP v3 热会话的启动配置。
@@ -60,6 +64,8 @@ pub struct AcpWarmConfig {
     pub effort_requires_restart_if_unsupported_live: bool,
     /// 插件附带的受管资源守卫（如 `OverlayGuard` / `FallbackStageGuard`），确保子进程彻底退出后才释放。
     pub resource_guard: Option<Box<dyn Send + Sync>>,
+    /// 运行时方言钩子（压缩、并发 steer、fork/rewind 与工具 Diff 提取）。
+    pub dialect: AcpDialectHooks,
 }
 
 /// 组合单轮发送给 ACP 的提示词（首轮按需注入系统指令，后续轮次按需拼接增量系统提醒）。
@@ -152,10 +158,11 @@ pub async fn pump_event_receiver_to_typed_sender(
     }
 }
 
-struct ActiveTurnState {
-    turn_id: String,
-    interrupted: bool,
-    force_killed: bool,
+pub(crate) struct ActiveTurnState {
+    pub(crate) turn_id: String,
+    pub(crate) interrupted: bool,
+    pub(crate) force_killed: bool,
+    pub(crate) in_flight_prompts: u32,
 }
 
 struct PendingPermissionEntry {
@@ -164,7 +171,7 @@ struct PendingPermissionEntry {
 }
 
 #[derive(Debug, Clone)]
-enum TurnOutcome {
+pub(crate) enum TurnOutcome {
     Completed { interrupted: bool },
     Failed { error: String, interrupted: bool },
 }
@@ -188,28 +195,37 @@ fn merge_open_payload(dst: &mut Value, incoming: &Value) {
 }
 
 /// 进程与协议状态共享内核（供后台 stdout 读循环、轮次监听任务与 `AgentSessionResource` 方法安全共用）。
-struct AcpWarmCore {
-    runtime_name: String,
+pub(crate) struct AcpWarmCore {
+    pub(crate) runtime_name: String,
+    pub(crate) cwd: String,
     tool_policy: ToolPolicySpec,
-    session_id: Mutex<Option<String>>,
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    pub(crate) dialect: AcpDialectHooks,
+    pub(crate) session_id: Mutex<Option<String>>,
+    pub(crate) mcp_servers_json: Mutex<Vec<Value>>,
+    pub(crate) stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Mutex<Option<Child>>,
-    pending_rpc: Arc<Mutex<PendingState>>,
+    pub(crate) pending_rpc: Arc<Mutex<PendingState>>,
     next_rpc_id: AtomicU64,
     next_turn_seq: AtomicU64,
     next_perm_seq: AtomicU64,
-    hub: Arc<EventHub>,
+    pub(crate) hub: Arc<EventHub>,
     suppress_session_updates: AtomicBool,
     steering_supported: AtomicBool,
     has_native_modes: AtomicBool,
-    alive: AtomicBool,
-    busy: AtomicBool,
-    closing: AtomicBool,
-    active_turn: std::sync::Mutex<Option<ActiveTurnState>>,
+    pub(crate) seen_compact_command: AtomicBool,
+    pub(crate) cached_context_window: AtomicU64,
+    pub(crate) last_used_tokens: AtomicU64,
+    pub(crate) compacting_rpc_id: AtomicU64,
+    pub(crate) alive: AtomicBool,
+    pub(crate) busy: AtomicBool,
+    pub(crate) closing: AtomicBool,
+    pub(crate) active_turn: std::sync::Mutex<Option<ActiveTurnState>>,
     pending_permissions: Mutex<HashMap<String, PendingPermissionEntry>>,
     pending_permission_count: AtomicU32,
     subagent_tracker: std::sync::Mutex<AcpSubagentTracker>,
     tool_states: std::sync::Mutex<HashMap<String, AcpToolCallState>>,
+    fingerprint_tracker: std::sync::Mutex<MessageFingerprintTracker>,
+    pub(crate) diff_accumulator: std::sync::Mutex<TurnDiffAccumulator>,
     open_payload: Mutex<Value>,
     permission_modes: Mutex<Vec<PermissionModeDescriptor>>,
     current_mode: Mutex<Option<String>>,
@@ -234,7 +250,7 @@ impl AcpWarmCore {
             .unwrap_or_default()
     }
 
-    async fn register_rpc_waiter(
+    pub(crate) async fn register_rpc_waiter(
         &self,
     ) -> std::result::Result<(u64, oneshot::Receiver<std::result::Result<Value, RpcError>>), String>
     {
@@ -251,7 +267,7 @@ impl AcpWarmCore {
         Ok((id, rx))
     }
 
-    async fn rpc_call(
+    pub(crate) async fn rpc_call(
         &self,
         method: &str,
         params: Value,
@@ -323,7 +339,11 @@ impl AcpWarmCore {
     }
 
     /// 原子收口当前活跃轮次（保证单轮只发射一次终态事件，且 `busy=false` 先于终态事件生效）。
-    async fn finish_active_turn(&self, expected_turn_id: Option<&str>, outcome: TurnOutcome) {
+    pub(crate) async fn finish_active_turn(
+        &self,
+        expected_turn_id: Option<&str>,
+        outcome: TurnOutcome,
+    ) {
         let taken = {
             let mut guard = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
             let matches = match (guard.as_ref(), expected_turn_id) {
@@ -434,6 +454,7 @@ impl AcpWarmCore {
                         if !res.is_null() {
                             let mut payload_guard = self.open_payload.lock().await;
                             merge_open_payload(&mut payload_guard, &res);
+                            self.update_context_window_from_payload(&payload_guard, Some(model));
                         }
                         *self.current_model.lock().await = Some(model.to_string());
                         return Ok(());
@@ -459,6 +480,7 @@ impl AcpWarmCore {
                 if !res.is_null() {
                     let mut payload_guard = self.open_payload.lock().await;
                     merge_open_payload(&mut payload_guard, &res);
+                    self.update_context_window_from_payload(&payload_guard, Some(model));
                 }
                 *self.current_model.lock().await = Some(model.to_string());
                 Ok(())
@@ -850,6 +872,9 @@ async fn handle_v3_session_update(core: &Arc<AcpWarmCore>, params: &Value) {
     match kind {
         "available_commands_update" => {
             let cmds = parse_available_commands_update(update);
+            if has_compact_slash_command(&cmds) {
+                core.seen_compact_command.store(true, Ordering::SeqCst);
+            }
             core.hub.emit(AgentEvent::CommandsUpdated(cmds));
         }
         "subagent_update" | "subagent" | "subagent_lifecycle" => {
@@ -1003,85 +1028,60 @@ async fn handle_v3_session_update(core: &Arc<AcpWarmCore>, params: &Value) {
             for ev in to_emit {
                 core.hub.emit(ev);
             }
+            if let Some(extractor) = core.dialect.extract_tool_diff {
+                let entries = extractor(update);
+                if !entries.is_empty() {
+                    let maybe_diff = core
+                        .diff_accumulator
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .merge_entries(&turn_id, entries);
+                    if let Some(diff_ev) = maybe_diff {
+                        core.hub.emit(AgentEvent::TurnDiff(diff_ev));
+                    }
+                }
+            }
+        }
+        "usage_update" => {
+            if let Some(snap) =
+                extract_acp_usage_update(update, params.get("_meta"), core.fallback_context_window())
+            {
+                core.record_context_usage(snap);
+            }
+        }
+        "x.ai/models/update" => {
+            let cur_model = core.current_model.lock().await.clone();
+            core.update_context_window_from_payload(update, cur_model.as_deref());
+            if let Some(snap) =
+                extract_acp_usage_update(update, params.get("_meta"), core.fallback_context_window())
+            {
+                core.record_context_usage(snap);
+            }
         }
         "usage" => {
-            let input_tokens = update
-                .get("inputTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let output_tokens = update
-                .get("outputTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let cache_read_tokens = update
-                .get("cacheReadTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            core.hub.emit(AgentEvent::Usage(TokenUsage {
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-            }));
-            if let Some(ctx_win) = update
-                .get("contextWindow")
-                .or_else(|| update.get("totalContextTokens"))
-                .and_then(Value::as_u64)
-                .filter(|&v| v > 0)
-            {
-                let used = update
-                    .get("usedTokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(input_tokens.saturating_add(output_tokens));
-                let cache_write_tokens = update
-                    .get("cacheWriteTokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                core.hub.emit(AgentEvent::ContextUsage(ContextUsageSnapshot {
-                    used_tokens: used,
-                    context_window: ctx_win,
-                    auto_compact_window: update
-                        .get("autoCompactWindow")
-                        .and_then(Value::as_u64),
-                    cache_read_tokens,
-                    cache_write_tokens,
-                    breakdown_json: None,
-                }));
+            let (usage, maybe_ctx) = extract_legacy_usage_update(update);
+            core.hub.emit(AgentEvent::Usage(usage));
+            if let Some(snap) = maybe_ctx {
+                core.record_context_usage(snap);
             }
         }
         "context_usage" => {
-            let used_tokens = update
-                .get("usedTokens")
-                .or_else(|| update.get("used_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let context_window = update
-                .get("contextWindow")
-                .or_else(|| update.get("context_window"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if context_window > 0 {
-                core.hub.emit(AgentEvent::ContextUsage(ContextUsageSnapshot {
-                    used_tokens,
-                    context_window,
-                    auto_compact_window: update
-                        .get("autoCompactWindow")
-                        .or_else(|| update.get("auto_compact_window"))
-                        .and_then(Value::as_u64),
-                    cache_read_tokens: update
-                        .get("cacheReadTokens")
-                        .or_else(|| update.get("cache_read_tokens"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                    cache_write_tokens: update
-                        .get("cacheWriteTokens")
-                        .or_else(|| update.get("cache_write_tokens"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                    breakdown_json: update.get("breakdown").map(|v| v.to_string()),
-                }));
+            if let Some(snap) = extract_legacy_context_usage(update) {
+                core.record_context_usage(snap);
             }
         }
         _ => {}
+    }
+
+    // 兼容 Grok 等通过任意 session/update._meta.totalTokens 透传上下文占用的方言
+    if !matches!(kind, "usage_update" | "usage" | "context_usage" | "x.ai/models/update")
+        && (params.get("_meta").is_some() || update.get("_meta").is_some())
+    {
+        if let Some(snap) =
+            extract_acp_usage_update(update, params.get("_meta"), core.fallback_context_window())
+        {
+            core.record_context_usage(snap);
+        }
     }
 }
 
@@ -1153,10 +1153,14 @@ impl AcpWarmSession {
         });
 
         let (hub, event_rx) = EventHub::new();
+        let initial_window = cfg.dialect.model_context_window_hint.unwrap_or(0);
         let core = Arc::new(AcpWarmCore {
             runtime_name: cfg.runtime_name.clone(),
+            cwd: cfg.cwd.display().to_string(),
             tool_policy: cfg.tool_policy.clone(),
+            dialect: cfg.dialect.clone(),
             session_id: Mutex::new(None),
+            mcp_servers_json: Mutex::new(Vec::new()),
             stdin: Arc::new(Mutex::new(Some(stdin))),
             child: Mutex::new(Some(child)),
             pending_rpc: Arc::new(Mutex::new(PendingState::new())),
@@ -1167,6 +1171,10 @@ impl AcpWarmSession {
             suppress_session_updates: AtomicBool::new(false),
             steering_supported: AtomicBool::new(false),
             has_native_modes: AtomicBool::new(false),
+            seen_compact_command: AtomicBool::new(false),
+            cached_context_window: AtomicU64::new(initial_window),
+            last_used_tokens: AtomicU64::new(0),
+            compacting_rpc_id: AtomicU64::new(0),
             alive: AtomicBool::new(true),
             busy: AtomicBool::new(false),
             closing: AtomicBool::new(false),
@@ -1175,6 +1183,8 @@ impl AcpWarmSession {
             pending_permission_count: AtomicU32::new(0),
             subagent_tracker: std::sync::Mutex::new(AcpSubagentTracker::new()),
             tool_states: std::sync::Mutex::new(HashMap::new()),
+            fingerprint_tracker: std::sync::Mutex::new(MessageFingerprintTracker::default()),
+            diff_accumulator: std::sync::Mutex::new(TurnDiffAccumulator::default()),
             open_payload: Mutex::new(Value::Null),
             permission_modes: Mutex::new(Vec::new()),
             current_mode: Mutex::new(cfg.launched_with_restart_only_mode.clone()),
@@ -1214,6 +1224,13 @@ impl AcpWarmSession {
 
                 if !has_method {
                     if let Some(id) = id_opt {
+                        // 在读取下一条 stdout 通知前原子清除压缩期标记，确保压缩完成后的首条新 usage_update 零竞态恢复
+                        let _ = reader_core.compacting_rpc_id.compare_exchange(
+                            id,
+                            0,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
                         let waiter = reader_core.pending_rpc.lock().await.waiters.remove(&id);
                         if let Some(tx) = waiter {
                             if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
@@ -1248,12 +1265,25 @@ impl AcpWarmSession {
                                     | "config_option_update"
                                     | "available_modes_update"
                                     | "current_mode_update"
+                                    | "x.ai/models/update"
                             )
                         });
                     if is_metadata_update
                         || !reader_core.suppress_session_updates.load(Ordering::SeqCst)
                     {
                         handle_v3_session_update(&reader_core, &params).await;
+                    }
+                } else if method == "x.ai/models/update" {
+                    let cur_model = reader_core.current_model.lock().await.clone();
+                    reader_core.update_context_window_from_payload(&params, cur_model.as_deref());
+                    if !reader_core.suppress_session_updates.load(Ordering::SeqCst) {
+                        if let Some(snap) = extract_acp_usage_update(
+                            &params,
+                            params.get("_meta"),
+                            reader_core.fallback_context_window(),
+                        ) {
+                            reader_core.record_context_usage(snap);
+                        }
                     }
                 } else if method == "session/request_permission" {
                     if let Some(rpc_req_id) = req_id_opt {
@@ -1467,6 +1497,7 @@ impl AcpWarmSession {
             .cloned()
             .collect();
         let mcp_arr = to_acp_mcp_servers(&filtered_mcps);
+        *self.core.mcp_servers_json.lock().await = mcp_arr.clone();
 
         let open_result: std::result::Result<(String, Value), String> = {
             let _cleanup = match around_session_open {
@@ -1536,6 +1567,8 @@ impl AcpWarmSession {
 
         *self.core.session_id.lock().await = Some(bound_session_id.clone());
         *self.core.open_payload.lock().await = open_payload.clone();
+        self.core
+            .update_context_window_from_payload(&open_payload, cfg.model.as_deref());
 
         // 提取原生权限模式列表（无原生列表时回退网关可真实强制的 ask / accept-edits / full-access）
         let (native_modes, native_current) = extract_acp_permission_modes(
@@ -1656,7 +1689,7 @@ impl AcpWarmSession {
     }
 
     pub fn supports_steering(&self) -> bool {
-        self.core.steering_supported.load(Ordering::SeqCst)
+        self.core.steering_supported.load(Ordering::SeqCst) || self.core.dialect.prompt_steers
     }
 
     pub async fn permission_modes(&self) -> Vec<PermissionModeDescriptor> {
@@ -1707,6 +1740,7 @@ impl AgentSessionResource for AcpWarmSession {
                 turn_id: turn_id.clone(),
                 interrupted: false,
                 force_killed: false,
+                in_flight_prompts: 1,
             });
             self.core.busy.store(true, Ordering::SeqCst);
         }
@@ -1835,6 +1869,11 @@ impl AgentSessionResource for AcpWarmSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.core
+            .diff_accumulator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_turn();
 
         let composed = compose_turn_prompt(
             self.core.system_prompt.as_deref(),
@@ -1843,6 +1882,7 @@ impl AgentSessionResource for AcpWarmSession {
             turn_num == 1,
             self.core.prepend_system_prompt_on_first_turn,
         );
+        let prompt_for_cp = composed.clone();
         let prompt_blocks = build_prompt_blocks(composed, turn.attachments);
 
         let (rpc_id, rx) = match self.core.register_rpc_waiter().await {
@@ -1878,6 +1918,17 @@ impl AgentSessionResource for AcpWarmSession {
             return Ok(WitResult::Err(err));
         }
 
+        if self.core.dialect.rewind_via_agy_fork_meta || self.core.dialect.fork_rpc_method.is_some()
+        {
+            let cp = self
+                .core
+                .fingerprint_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(&turn_id, &prompt_for_cp);
+            self.core.hub.emit(AgentEvent::CheckpointRecorded(cp));
+        }
+
         let core_for_watch = Arc::clone(&self.core);
         let tid_for_watch = turn_id.clone();
         tokio::spawn(async move {
@@ -1903,9 +1954,8 @@ impl AgentSessionResource for AcpWarmSession {
                     interrupted: false,
                 },
             };
-            // 回合结束仅收口本轮并发射 TurnCompleted/TurnFailed，保持子进程存活承接下一轮
             core_for_watch
-                .finish_active_turn(Some(&tid_for_watch), outcome)
+                .complete_prompt_in_turn(&tid_for_watch, outcome)
                 .await;
         });
 
@@ -1914,16 +1964,22 @@ impl AgentSessionResource for AcpWarmSession {
 
     async fn steer_turn(
         &self,
-        _turn_id: String,
+        turn_id: String,
         message: String,
         attachments: Vec<AttachmentItem>,
     ) -> zpf_sdk::Result<WitResult<(), String>> {
-        if !self.core.steering_supported.load(Ordering::SeqCst) {
-            return Ok(WitResult::Err("当前 ACP 服务端不支持回合内 steering".into()));
-        }
         let Some(sid) = self.core.session_id.lock().await.clone() else {
             return Ok(WitResult::Err("ACP 会话尚未绑定 sessionId".into()));
         };
+        if self.core.dialect.prompt_steers {
+            return Ok(self
+                .core
+                .steer_via_prompt(sid, turn_id, message, attachments)
+                .await);
+        }
+        if !self.core.steering_supported.load(Ordering::SeqCst) {
+            return Ok(WitResult::Err("当前 ACP 服务端不支持回合内 steering".into()));
+        }
         let prompt_blocks = build_prompt_blocks(message, attachments);
         match self
             .core
@@ -2133,12 +2189,9 @@ impl AgentSessionResource for AcpWarmSession {
 
     async fn compact(
         &self,
-        _instructions: Option<String>,
+        instructions: Option<String>,
     ) -> zpf_sdk::Result<WitResult<(), String>> {
-        Ok(WitResult::Err(format!(
-            "{} 当前不支持 ACP 原生会话压缩",
-            self.core.runtime_name
-        )))
+        Ok(self.core.compact_native(instructions).await)
     }
 
     async fn stop_subagent(
@@ -2174,21 +2227,15 @@ impl AgentSessionResource for AcpWarmSession {
         }
     }
 
-    async fn fork(&self, _req: ForkRequest) -> zpf_sdk::Result<WitResult<ForkResult, String>> {
-        Ok(WitResult::Err(format!(
-            "{} 当前不支持原生会话分叉",
-            self.core.runtime_name
-        )))
+    async fn fork(&self, req: ForkRequest) -> zpf_sdk::Result<WitResult<ForkResult, String>> {
+        Ok(self.core.fork_native(req).await)
     }
 
     async fn rewind(
         &self,
-        _req: RewindRequest,
+        req: RewindRequest,
     ) -> zpf_sdk::Result<WitResult<RewindResult, String>> {
-        Ok(WitResult::Err(format!(
-            "{} 当前不支持原生会话回退",
-            self.core.runtime_name
-        )))
+        Ok(self.core.rewind_native(req).await)
     }
 
     async fn enqueue_followup(
@@ -2234,10 +2281,7 @@ impl AgentSessionResource for AcpWarmSession {
     async fn get_session_diff(
         &self,
     ) -> zpf_sdk::Result<WitResult<Option<TurnDiffEvent>, String>> {
-        Ok(WitResult::Err(format!(
-            "{} 当前不支持原生会话 Diff 查询",
-            self.core.runtime_name
-        )))
+        Ok(self.core.get_session_diff_native())
     }
 
     async fn health_check(&self) -> zpf_sdk::Result<SessionHealth> {

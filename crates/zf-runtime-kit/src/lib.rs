@@ -5,6 +5,9 @@ pub mod acp;
 pub mod acp_modes;
 pub mod acp_subagent;
 pub mod acp_v3;
+pub mod acp_v3_native;
+#[cfg(test)]
+mod acp_v3_native_tests;
 pub mod auth_probe;
 pub mod command_scan;
 pub mod contract_test;

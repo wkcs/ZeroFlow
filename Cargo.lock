@@ -7311,7 +7311,9 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "blake3",
  "serde_json",
+ "similar",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",

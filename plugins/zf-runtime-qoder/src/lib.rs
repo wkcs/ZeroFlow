@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
     AuthState, AuthStatus, EnvPair, HookCapabilities, PermissionEnforcement,
-    PermissionModeDescriptor, RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode,
-    SlashCommandDescriptor, SteeringMode, TransportMode,
+    PermissionModeDescriptor, RewindSupport, RuntimeCapability, RuntimeInfo, SessionOpenSpec,
+    SideQuestionMode, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode, TransportMode,
 };
 use zf_runtime_kit::acp::{probe_acp_catalog_with_cwd, probe_acp_commands};
 use zf_runtime_kit::acp_modes::resolve_acp_permission_modes_with_fallback;
 use zf_runtime_kit::acp_v3::{AcpWarmConfig, AcpWarmSession};
+use zf_runtime_kit::acp_v3_native::{has_compact_slash_command, AcpDialectHooks};
 use zf_runtime_kit::auth_probe::{
     inspect_json_credentials, lookup_env_override, resolve_env_home, JsonCredentialPresence,
 };
@@ -63,11 +64,12 @@ pub fn qoder_launch_only_permission_modes() -> Vec<PermissionModeDescriptor> {
 pub fn qoder_capabilities(
     supports_reasoning_effort: bool,
     supports_steering: bool,
+    supports_compact: bool,
 ) -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::Acp,
         supports_resume: true,
-        supports_fork: false,
+        supports_fork: true,
         supports_followup: true,
         steering: if supports_steering {
             SteeringMode::InjectLive
@@ -77,9 +79,9 @@ pub fn qoder_capabilities(
         supports_mcp: true,
         supports_tool_policy: true,
         supports_reasoning_effort,
-        supports_compact: false,
+        supports_compact,
         supports_compact_instructions: false,
-        supports_context_usage: false,
+        supports_context_usage: true,
         supports_orthogonal_plan: false,
         supports_native_subagents: true,
         supports_stop_subagent: false,
@@ -94,9 +96,9 @@ pub fn qoder_capabilities(
             session_start: true,
             pre_compact: false,
         },
-        rewind: zf_contracts::zeroflow_runtime::types::RewindSupport::None,
+        rewind: RewindSupport::None,
         supports_staged_rewind: false,
-        side_question: zf_contracts::zeroflow_runtime::types::SideQuestionMode::None,
+        side_question: SideQuestionMode::EphemeralFork,
         supports_turn_diff: false,
         supports_auto_compaction_toggle: false,
         supports_native_followup_queue: false,
@@ -406,42 +408,50 @@ impl Adapter for QoderRuntimeImpl {
         let is_cn = bin.as_deref().is_some_and(is_qoder_cn_binary);
         let launch_only = qoder_launch_only_permission_modes();
 
-        let (models, supports_effort, native_modes, native_default, supports_steering, slash_commands) =
-            if online {
-                let b = bin.as_deref().unwrap();
-                let acp_timeout = total_budget
-                    .saturating_sub(probe_started.elapsed())
-                    .min(Duration::from_secs(4));
-                // 被动探测严禁附加 `--yolo`，且总预算严控在 6s 内。
-                let acp_cat = if acp_timeout >= Duration::from_millis(200) {
-                    probe_acp_catalog_with_cwd(b, &["--acp"], &env_pairs, acp_timeout, None, true)
-                        .await
-                } else {
-                    None
-                };
-                let (models, eff, modes, def_mode, steering, acp_cmds) = match acp_cat {
-                    Some(cat) => (
-                        cat.models,
-                        cat.supports_reasoning_effort,
-                        cat.permission_modes,
-                        cat.default_permission_mode,
-                        cat.supports_steering,
-                        cat.slash_commands,
-                    ),
-                    None => (Vec::new(), false, Vec::new(), None, false, Vec::new()),
-                };
-                let local_cmds = scan_qoder_local_commands(None, &env, is_cn);
-                (
-                    models,
-                    eff,
-                    modes,
-                    def_mode,
-                    steering,
-                    merge_slash_commands(acp_cmds, local_cmds),
-                )
+        let (
+            models,
+            supports_effort,
+            native_modes,
+            native_default,
+            supports_steering,
+            supports_compact,
+            slash_commands,
+        ) = if online {
+            let b = bin.as_deref().unwrap();
+            let acp_timeout = total_budget
+                .saturating_sub(probe_started.elapsed())
+                .min(Duration::from_secs(4));
+            // 被动探测严禁附加 `--yolo`，且总预算严控在 6s 内。
+            let acp_cat = if acp_timeout >= Duration::from_millis(200) {
+                probe_acp_catalog_with_cwd(b, &["--acp"], &env_pairs, acp_timeout, None, true).await
             } else {
-                (Vec::new(), false, Vec::new(), None, false, Vec::new())
+                None
             };
+            let (models, eff, modes, def_mode, steering, acp_cmds) = match acp_cat {
+                Some(cat) => (
+                    cat.models,
+                    cat.supports_reasoning_effort,
+                    cat.permission_modes,
+                    cat.default_permission_mode,
+                    cat.supports_steering,
+                    cat.slash_commands,
+                ),
+                None => (Vec::new(), false, Vec::new(), None, false, Vec::new()),
+            };
+            let supports_compact = has_compact_slash_command(&acp_cmds);
+            let local_cmds = scan_qoder_local_commands(None, &env, is_cn);
+            (
+                models,
+                eff,
+                modes,
+                def_mode,
+                steering,
+                supports_compact,
+                merge_slash_commands(acp_cmds, local_cmds),
+            )
+        } else {
+            (Vec::new(), false, Vec::new(), None, false, false, Vec::new())
+        };
 
         let (permission_modes, default_permission_mode) =
             resolve_acp_permission_modes_with_fallback(native_modes, native_default, &launch_only);
@@ -459,7 +469,7 @@ impl Adapter for QoderRuntimeImpl {
             } else {
                 "未检测到 qodercli / qoderclicn CLI".into()
             }),
-            capabilities: qoder_capabilities(supports_effort, supports_steering),
+            capabilities: qoder_capabilities(supports_effort, supports_steering, supports_compact),
             permission_modes,
             default_permission_mode,
             models,
@@ -552,6 +562,10 @@ impl Adapter for QoderRuntimeImpl {
             launched_with_restart_only_mode: launched_yolo,
             effort_requires_restart_if_unsupported_live: false,
             resource_guard: Some(Box::new(prepared)),
+            dialect: AcpDialectHooks {
+                fork_rpc_method: Some("session/fork"),
+                ..AcpDialectHooks::default()
+            },
         };
 
         match AcpWarmSession::open(cfg).await {
@@ -624,13 +638,23 @@ mod tests {
 
     #[test]
     fn qoder_capabilities_report_acp() {
-        let cap = qoder_capabilities(true, false);
+        let cap = qoder_capabilities(true, false, false);
         assert_eq!(cap.transport, TransportMode::Acp);
         assert!(cap.supports_resume);
+        assert!(cap.supports_fork);
         assert!(cap.supports_followup);
         assert!(cap.supports_mcp);
         assert!(cap.supports_reasoning_effort);
+        assert!(cap.supports_context_usage);
+        assert!(!cap.supports_compact);
+        assert!(!cap.supports_compact_instructions);
+        assert_eq!(cap.rewind, RewindSupport::None);
+        assert_eq!(cap.side_question, SideQuestionMode::EphemeralFork);
         assert!(cap.supports_live_permission_callback);
+
+        let cap_compact = qoder_capabilities(true, false, true);
+        assert!(cap_compact.supports_compact);
+        assert!(!cap_compact.supports_compact_instructions);
     }
 
     #[cfg(unix)]
@@ -907,5 +931,114 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert_eq!(unauth.auth.state, AuthState::Unauthenticated);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn qoder_dynamic_compact_probe_and_fork_method_not_found_degradation() {
+        use std::os::unix::fs::PermissionsExt;
+        use zf_contracts::zeroflow_runtime::types::{AgentEvent, ForkRequest};
+        use zpf_sdk::InvokeOpts;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_qoder = tmp.path().join("qodercli-native");
+        std::fs::write(
+            &fake_qoder,
+            r#"#!/usr/bin/env python3
+import json, sys
+if sys.argv[1:] == ["--version"]:
+    print("qodercli 0.9.5")
+    sys.exit(0)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"q-n1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact session"}]}}
+        }), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"q-n1"}}), flush=True)
+    elif method == "session/fork":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32601,"message":"Method not found"}}), flush=True)
+    elif method in ("session/set_model", "session/set_config_option", "session/close"):
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_qoder, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let info = QoderRuntimeImpl
+            .probe_with_config(Some(fake_qoder.display().to_string()), vec![])
+            .await
+            .unwrap();
+        assert!(info.capabilities.supports_compact, "探测到 compact 命令时应置 supports_compact=true");
+        assert!(!info.capabilities.supports_compact_instructions);
+        assert!(info.capabilities.supports_context_usage);
+        assert!(info.capabilities.supports_fork);
+        assert_eq!(info.capabilities.rewind, RewindSupport::None);
+
+        let spec = SessionOpenSpec {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: tmp.path().join("stage-n").display().to_string(),
+            model: "default".into(),
+            reasoning_effort: None,
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
+            binary_path: Some(fake_qoder.display().to_string()),
+            extra_args: vec![],
+            system_prompt: String::new(),
+            env: vec![],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+        };
+        let sess = match QoderRuntimeImpl.open_session(spec).await.unwrap() {
+            WitResult::Ok(s) => s,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+        let mut rx = sess.events(InvokeOpts::default()).await.unwrap();
+        let res = sess
+            .fork(
+                ForkRequest {
+                    at_checkpoint: None,
+                    ephemeral: false,
+                    model_override: None,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(res, WitResult::Err(_)));
+        let _ = sess.close(InvokeOpts::default()).await.unwrap();
+
+        let mut saw_degraded = false;
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            match ev {
+                AgentEvent::CapabilityDegraded(r) if r.contains("session/fork") => {
+                    saw_degraded = true;
+                }
+                AgentEvent::SessionEnded(_) => break,
+                _ => {}
+            }
+        }
+        assert!(saw_degraded, "旧版 qodercli 返回 MethodNotFound 必须发射 CapabilityDegraded");
     }
 }
