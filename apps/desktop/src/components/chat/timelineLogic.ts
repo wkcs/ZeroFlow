@@ -832,11 +832,109 @@ export function buildTimelineTurns(
   return turns;
 }
 
-export function deriveDefaultWorkOpen(
-  turn: TimelineTurn,
-  isLatestAssistantTurn: boolean
+export type StepWorkEntry = Extract<
+  WorkEntryItem,
+  { kind: "thinking" | "tool" | "child_node" }
+>;
+
+export type TimelineSegment =
+  | {
+      kind: "steps";
+      key: string;
+      items: Array<{
+        entry: StepWorkEntry;
+        index: number;
+      }>;
+    }
+  | {
+      kind: "text";
+      key: string;
+      entry: Extract<WorkEntryItem, { kind: "text" }>;
+    }
+  | {
+      kind: "system";
+      key: string;
+      entry: Extract<WorkEntryItem, { kind: "system" }>;
+    }
+  | {
+      kind: "subagents";
+      key: string;
+      entries: Array<Extract<WorkEntryItem, { kind: "subagent" }>>;
+    };
+
+export function buildChronologicalSegments(entries: WorkEntryItem[]): TimelineSegment[] {
+  const segments: TimelineSegment[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.kind === "text") {
+      segments.push({ kind: "text", key: entry.id, entry });
+    } else if (entry.kind === "system") {
+      segments.push({ kind: "system", key: entry.id, entry });
+    } else if (entry.kind === "subagent") {
+      const last = segments[segments.length - 1];
+      if (last && last.kind === "subagents") {
+        last.entries.push(entry);
+      } else {
+        segments.push({
+          kind: "subagents",
+          key: `subagents-${entry.id}`,
+          entries: [entry],
+        });
+      }
+    } else {
+      const last = segments[segments.length - 1];
+      if (last && last.kind === "steps") {
+        last.items.push({ entry, index: i });
+      } else {
+        segments.push({
+          kind: "steps",
+          key: `steps-${entry.id}`,
+          items: [{ entry, index: i }],
+        });
+      }
+    }
+  }
+  return segments;
+}
+
+/** 判断步骤分组内是否仍有执行中的工具调用或子节点活动 */
+export function hasRunningStepEntry(
+  items: ReadonlyArray<{ entry: StepWorkEntry }>
 ): boolean {
-  if (turn.streaming) return true;
-  if (isLatestAssistantTurn && turn.interrupted) return true;
-  return false;
+  return items.some(
+    ({ entry }) =>
+      (entry.kind === "tool" && entry.tool.status === "running") ||
+      (entry.kind === "child_node" && entry.status === "running")
+  );
+}
+
+/**
+ * 判断某个工具/思考步骤分组是否处于活跃执行态：
+ * - 非流式（已完成、历史记录、已打断）回合一律返回 `false`，默认折叠；
+ * - 流式回合中，末尾步骤分组保持活跃展开，避免连续工具调用之间闪动；
+ * - 若该分组后已产出正文回复，则视为本段工具执行完成并自动折叠；
+ * - 若其后仅穿插系统提示且组内仍有运行中工具或子节点，则保持展开直至完成。
+ */
+export function isStepSegmentActive(
+  segments: ReadonlyArray<TimelineSegment>,
+  segIdx: number,
+  turnStreaming: boolean
+): boolean {
+  if (!turnStreaming) return false;
+  const seg = segments[segIdx];
+  if (!seg || seg.kind !== "steps") return false;
+  if (segIdx === segments.length - 1) return true;
+  const hasSubsequentText = segments
+    .slice(segIdx + 1)
+    .some((next) => next.kind === "text");
+  if (hasSubsequentText) return false;
+  return hasRunningStepEntry(seg.items);
+}
+
+/** 结合用户手动展开/折叠覆盖态与活跃执行态，计算步骤分组当前是否展开 */
+export function resolveStepGroupOpen(
+  manualOpen: boolean | null,
+  isActive: boolean
+): boolean {
+  return manualOpen ?? isActive;
 }

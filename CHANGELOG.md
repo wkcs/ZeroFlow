@@ -32,6 +32,11 @@
 - **内置安全 Hook 边界修复**：修复普通对话下内置安全 Hook 误封原生子代理工具及权限门控硬编码放行的问题，并加固 Pi 运行时 Hook 的超时与无审批通道 Fail-Closed 拦截，以及子代理与审批终态单调性保护。
 - **无头执行防死锁**：Bot、Copilot 与临时单轮执行收到权限或人工输入请求时改为立即 Fail-Closed 快速拒答，避免后台会话超时挂起。
 
+## [0.5.8] - 2027-01-01
+
+### 优化
+- **对话时间线**：工具执行过程在执行期间保持展开，执行完成（产出正文或回合结束）及查看历史消息时自动折叠为单行摘要，点击可随时手动展开或收起，与思考过程交互体验保持一致。
+
 ## [0.5.7] - 2027-01-01
 
 ### 修复
@@ -148,7 +153,8 @@
 
 [Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.7.0...HEAD
 [0.7.0]: https://github.com/wkcs/ZeroFlow/compare/v0.6.0...v0.7.0
-[0.6.0]: https://github.com/wkcs/ZeroFlow/compare/v0.5.7...v0.6.0
+[0.6.0]: https://github.com/wkcs/ZeroFlow/compare/v0.5.8...v0.6.0
+[0.5.8]: https://github.com/wkcs/ZeroFlow/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/wkcs/ZeroFlow/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/wkcs/ZeroFlow/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/wkcs/ZeroFlow/compare/v0.5.4...v0.5.5
