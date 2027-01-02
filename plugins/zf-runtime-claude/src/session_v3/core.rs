@@ -11,8 +11,8 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::{oneshot, Mutex};
 use zf_contracts::model_catalog::strip_synthetic_extra_options;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, OptionUpdateOutcome, OptionValue, PermissionModeDescriptor, PermissionReply,
-    ToolPolicySpec, TurnTerminalEvent,
+    AgentEvent, CompactionPhase, CompactionStatusEvent, ContextUsageSnapshot, OptionUpdateOutcome,
+    OptionValue, PermissionModeDescriptor, PermissionReply, ToolPolicySpec, TurnTerminalEvent,
 };
 use zf_runtime_kit::acp_v3::EventHub;
 use zf_runtime_kit::proc::{kill_process_tree, SemVer};
@@ -58,6 +58,7 @@ pub(super) struct ActiveTurnState {
     pub(super) outstanding_prompts: HashSet<String>,
     pub(super) use_result_uuid_accounting: Option<bool>,
     pub(super) saw_local_or_compact_output: bool,
+    pub(super) saw_compaction_terminal: bool,
     pub(super) streamed_text_by_scope: HashMap<Option<String>, bool>,
     pub(super) streamed_thinking_by_scope: HashMap<Option<String>, bool>,
     /// 若本轮由 `compact()` 触发，完成后通过此 oneshot 唤醒调用方。
@@ -80,6 +81,7 @@ impl ActiveTurnState {
             outstanding_prompts,
             use_result_uuid_accounting: None,
             saw_local_or_compact_output: false,
+            saw_compaction_terminal: false,
             streamed_text_by_scope: HashMap::new(),
             streamed_thinking_by_scope: HashMap::new(),
             compact_done_tx,
@@ -110,6 +112,11 @@ pub(super) enum TurnOutcome {
 }
 
 pub(super) struct ClaudeWarmCore {
+    pub(super) binary: String,
+    pub(super) cwd: String,
+    pub(super) launch_env: Vec<(String, String)>,
+    pub(super) initial_resume_session_id: Option<String>,
+    pub(super) file_checkpointing_enabled: bool,
     pub(super) tool_policy: ToolPolicySpec,
     pub(super) root_blocks_bypass: bool,
     pub(super) stdin: Arc<Mutex<Option<ChildStdin>>>,
@@ -122,9 +129,14 @@ pub(super) struct ClaudeWarmCore {
     pub(super) hub: Arc<EventHub>,
     pub(super) alive: AtomicBool,
     pub(super) busy: AtomicBool,
+    pub(super) rewinding: AtomicBool,
     pub(super) closing: AtomicBool,
     pub(super) bound_session_id: std::sync::Mutex<Option<String>>,
     pub(super) cli_version: std::sync::Mutex<Option<SemVer>>,
+    pub(super) cached_auto_compact_window: std::sync::Mutex<Option<u64>>,
+    pub(super) last_context_usage: std::sync::Mutex<Option<ContextUsageSnapshot>>,
+    pub(super) supports_get_context_usage: AtomicBool,
+    pub(super) recorded_checkpoints: std::sync::Mutex<HashSet<String>>,
     pub(super) active_turn: std::sync::Mutex<Option<ActiveTurnState>>,
     pub(super) pending_permissions: Mutex<HashMap<String, PendingPermissionEntry>>,
     pub(super) pending_user_inputs: Mutex<HashMap<String, PendingUserInputEntry>>,
@@ -234,6 +246,58 @@ impl ClaudeWarmCore {
         if should_emit {
             self.hub.emit(AgentEvent::SessionBound(trimmed.to_string()));
         }
+    }
+
+    /// 返回当前已绑定的 Claude 原生会话 ID；若尚未收到运行期 `session_id` 则回退至启动时的 `resume_session_id`。
+    pub(super) fn effective_session_id(&self) -> Option<String> {
+        self.bound_session_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| self.initial_resume_session_id.clone())
+    }
+
+    pub(super) fn cached_auto_compact_window(&self) -> Option<u64> {
+        *self
+            .cached_auto_compact_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn set_cached_auto_compact_window(&self, window: u64) {
+        if window == 0 {
+            return;
+        }
+        *self
+            .cached_auto_compact_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(window);
+    }
+
+    pub(super) fn last_context_usage_snapshot(&self) -> Option<ContextUsageSnapshot> {
+        self.last_context_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(super) fn set_last_context_usage_snapshot(&self, snap: ContextUsageSnapshot) {
+        *self
+            .last_context_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(snap);
+    }
+
+    /// 去重登记已捕获的用户消息检查点 UUID；仅首次出现返回 `true`。
+    pub(super) fn record_checkpoint_once(&self, uuid: &str) -> bool {
+        let trimmed = uuid.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.recorded_checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(trimmed.to_string())
     }
 
     pub(super) fn decrement_pending_perm_count(&self) {
@@ -354,6 +418,32 @@ impl ClaudeWarmCore {
         self.busy.store(false, Ordering::SeqCst);
 
         if let Some(done_tx) = turn.compact_done_tx.take() {
+            if !turn.saw_compaction_terminal {
+                let comp_ev = match &error_msg {
+                    Some(e) => CompactionStatusEvent {
+                        phase: CompactionPhase::Failed,
+                        summary: None,
+                        error: Some(e.clone()),
+                        pre_tokens: None,
+                        post_tokens: None,
+                    },
+                    None if interrupted => CompactionStatusEvent {
+                        phase: CompactionPhase::Failed,
+                        summary: None,
+                        error: Some("会话压缩已中断".into()),
+                        pre_tokens: None,
+                        post_tokens: None,
+                    },
+                    None => CompactionStatusEvent {
+                        phase: CompactionPhase::Completed,
+                        summary: summary.clone(),
+                        error: None,
+                        pre_tokens: None,
+                        post_tokens: None,
+                    },
+                };
+                self.hub.emit(AgentEvent::CompactionStatus(comp_ev));
+            }
             let _ = match &error_msg {
                 Some(e) => done_tx.send(Err(e.clone())),
                 None if interrupted => done_tx.send(Err("会话压缩已中断".into())),

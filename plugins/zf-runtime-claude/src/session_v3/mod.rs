@@ -3,9 +3,10 @@
 //! 阶梯热切 `update_options`、双段式中断、`compact`、`stop_subagent` 与嵌套 Subagent 乱序帧纠偏。
 
 mod core;
+mod native_ops;
 mod protocol;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -129,8 +130,19 @@ impl ClaudeWarmSession {
             .map(ToString::to_string);
 
         let root_blocks_bypass = is_root && !has_is_sandbox_enabled(&spec.env);
+        let initial_resume_session_id = spec
+            .resume_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let (hub, event_rx) = EventHub::new();
         let core = Arc::new(ClaudeWarmCore {
+            binary,
+            cwd: spec.cwd.clone(),
+            launch_env: launch.env.clone(),
+            initial_resume_session_id,
+            file_checkpointing_enabled: true,
             tool_policy: spec.tool_policy.clone(),
             root_blocks_bypass,
             stdin: Arc::new(Mutex::new(Some(stdin))),
@@ -143,9 +155,14 @@ impl ClaudeWarmSession {
             hub,
             alive: AtomicBool::new(true),
             busy: AtomicBool::new(false),
+            rewinding: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             bound_session_id: std::sync::Mutex::new(None),
             cli_version: std::sync::Mutex::new(None),
+            cached_auto_compact_window: std::sync::Mutex::new(None),
+            last_context_usage: std::sync::Mutex::new(None),
+            supports_get_context_usage: AtomicBool::new(true),
+            recorded_checkpoints: std::sync::Mutex::new(HashSet::new()),
             active_turn: std::sync::Mutex::new(None),
             pending_permissions: Mutex::new(HashMap::new()),
             pending_user_inputs: Mutex::new(HashMap::new()),
@@ -211,9 +228,15 @@ impl ClaudeWarmSession {
             }
         });
 
-        // 发起轻量控制面 initialize 握手：采集真实版本、命令与可用权限模式（旧版 CLI 若返回错误则静默跳过）
+        // 发起轻量控制面 initialize 握手：开启 enableFileCheckpointing，并采集真实版本、自动压缩窗口、命令与权限模式
         if let Ok(init_resp) = core
-            .send_control_request(json!({ "subtype": "initialize" }), Duration::from_secs(5))
+            .send_control_request(
+                json!({
+                    "subtype": "initialize",
+                    "enableFileCheckpointing": true,
+                }),
+                Duration::from_secs(5),
+            )
             .await
         {
             if let Some(ver_raw) = init_resp.get("claude_code_version").and_then(Value::as_str) {
@@ -223,6 +246,9 @@ impl ClaudeWarmSession {
             }
             if let Some(sid) = init_resp.get("session_id").and_then(Value::as_str) {
                 core.bind_session_id_if_changed(sid);
+            }
+            if let Some(acw) = protocol::extract_auto_compact_window(&init_resp) {
+                core.set_cached_auto_compact_window(acw);
             }
             let (resolved_modes, _) = resolve_claude_permission_modes(
                 Some(&init_resp),
@@ -278,6 +304,9 @@ impl ClaudeWarmSession {
                 .active_turn
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if self.core.rewinding.load(Ordering::SeqCst) {
+                return Err("当前正在执行 Claude 会话回退，请等待完成后再发起新轮次".into());
+            }
             if active.is_some() {
                 return Err("当前已有进行中的 Claude 轮次，请等待结束或使用 steer".into());
             }
@@ -792,7 +821,11 @@ impl AgentSessionResource for ClaudeWarmSession {
             return Ok(WitResult::Err(err));
         }
         match rx.await {
-            Ok(Ok(())) => Ok(WitResult::Ok(())),
+            Ok(Ok(())) => {
+                // 压缩完成后按需刷新真实上下文占用与分项明细（旧版 CLI 不支持时静默跳过）
+                native_ops::refresh_context_usage_if_supported(&self.core).await;
+                Ok(WitResult::Ok(()))
+            }
             Ok(Err(err)) => Ok(WitResult::Err(err)),
             Err(_) => Ok(WitResult::Err("会话压缩过程中连接中断".into())),
         }
@@ -846,12 +879,18 @@ impl AgentSessionResource for ClaudeWarmSession {
         }
     }
 
-    async fn fork(&self, _req: ForkRequest) -> zpf_sdk::Result<WitResult<ForkResult, String>> {
-        Ok(WitResult::Err("Claude Code 当前不支持原生会话分叉".into()))
+    async fn fork(&self, req: ForkRequest) -> zpf_sdk::Result<WitResult<ForkResult, String>> {
+        match native_ops::fork_session(&self.core, req).await {
+            Ok(res) => Ok(WitResult::Ok(res)),
+            Err(err) => Ok(WitResult::Err(err)),
+        }
     }
 
-    async fn rewind(&self, _req: RewindRequest) -> zpf_sdk::Result<WitResult<RewindResult, String>> {
-        Ok(WitResult::Err("Claude Code 当前不支持原生会话回退".into()))
+    async fn rewind(&self, req: RewindRequest) -> zpf_sdk::Result<WitResult<RewindResult, String>> {
+        match native_ops::rewind_session(&self.core, req).await {
+            Ok(res) => Ok(WitResult::Ok(res)),
+            Err(err) => Ok(WitResult::Err(err)),
+        }
     }
 
     async fn enqueue_followup(
@@ -877,9 +916,12 @@ impl AgentSessionResource for ClaudeWarmSession {
 
     async fn ask_side_question(
         &self,
-        _req: SideQuestionRequest,
+        req: SideQuestionRequest,
     ) -> zpf_sdk::Result<WitResult<SideQuestionResult, String>> {
-        Ok(WitResult::Err("Claude Code 当前不支持原生支线问答".into()))
+        match native_ops::ask_side_question_session(&self.core, req).await {
+            Ok(res) => Ok(WitResult::Ok(res)),
+            Err(err) => Ok(WitResult::Err(err)),
+        }
     }
 
     async fn get_session_diff(&self) -> zpf_sdk::Result<WitResult<Option<TurnDiffEvent>, String>> {
@@ -970,6 +1012,11 @@ impl ClaudeWarmSession {
         use zf_contracts::zeroflow_runtime::types::ToolPolicySpec;
         let (hub, event_rx) = EventHub::new();
         let core = Arc::new(ClaudeWarmCore {
+            binary: String::new(),
+            cwd: String::new(),
+            launch_env: Vec::new(),
+            initial_resume_session_id: None,
+            file_checkpointing_enabled: true,
             tool_policy: ToolPolicySpec {
                 allow_shell: true,
                 allow_file_write: true,
@@ -988,9 +1035,14 @@ impl ClaudeWarmSession {
             hub,
             alive: AtomicBool::new(true),
             busy: AtomicBool::new(true),
+            rewinding: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             bound_session_id: std::sync::Mutex::new(None),
             cli_version: std::sync::Mutex::new(None),
+            cached_auto_compact_window: std::sync::Mutex::new(None),
+            last_context_usage: std::sync::Mutex::new(None),
+            supports_get_context_usage: AtomicBool::new(false),
+            recorded_checkpoints: std::sync::Mutex::new(HashSet::new()),
             active_turn: std::sync::Mutex::new(Some(ActiveTurnState::new(
                 turn_id.to_string(),
                 prompt_uuid.to_string(),

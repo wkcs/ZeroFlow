@@ -10,9 +10,9 @@ use zf_contracts::zeroflow_runtime::adapter::{Adapter, AgentSession, AgentSessio
 use zf_contracts::zeroflow_runtime::types::{
     AgentEvent, AttachmentItem, AuthState, EnvPair, HookEventKind, HookSpec, InteractionMode,
     McpServerSpec, McpTransport, OptionKind, OptionPatch, OptionRole, OptionUpdateOutcome,
-    OptionValue, PermissionReply, PermissionReplyDecision, RuntimeInfo, SessionOpenSpec,
-    SkillDeliveryMode, SkillRootSpec, SlashCommandDescriptor, SubagentStatus, ToolPolicySpec,
-    TransportMode, TurnRequest,
+    OptionValue, PermissionReply, PermissionReplyDecision, RewindSupport, RuntimeInfo,
+    SessionOpenSpec, SideQuestionMode, SkillDeliveryMode, SkillRootSpec, SlashCommandDescriptor,
+    SubagentStatus, ToolPolicySpec, TransportMode, TurnRequest,
 };
 use zf_runtime_kit::contract_test::{run_adapter_contract_suite, ContractFixture};
 use zpf_codec::WitResult;
@@ -549,6 +549,14 @@ fn claude_capabilities_are_honest_v3() {
     assert!(caps.supports_compact_instructions);
     assert!(caps.supports_context_usage);
     assert!(!caps.supports_orthogonal_plan);
+    assert!(caps.supports_fork);
+    assert_eq!(caps.rewind, RewindSupport::HistoryAndFiles);
+    assert!(!caps.supports_staged_rewind);
+    assert_eq!(caps.side_question, SideQuestionMode::Native);
+    assert!(!caps.supports_turn_diff);
+    assert!(!caps.supports_auto_compaction_toggle);
+    assert!(!caps.supports_native_followup_queue);
+    assert!(!caps.supports_queue_mode);
     assert!(caps.hooks.pre_tool_use);
     assert!(caps.hooks.pre_compact);
 }

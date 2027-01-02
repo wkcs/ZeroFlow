@@ -6,8 +6,8 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, ContextUsageSnapshot, PermissionReply, SlashCommandDescriptor, TextChunkEvent,
-    TokenUsage, UserInputRequestEvent,
+    AgentEvent, CheckpointRef, CompactionPhase, CompactionStatusEvent, ContextUsageSnapshot,
+    PermissionReply, SlashCommandDescriptor, TextChunkEvent, TokenUsage, UserInputRequestEvent,
 };
 use zf_runtime_kit::command_scan::classify_slash_command_kind;
 
@@ -22,8 +22,97 @@ use super::core::{
     ClaudeWarmCore, PendingPermissionEntry, PendingUserInputEntry, TurnOutcome,
 };
 
-/// 从 `result` 帧的 `modelUsage` 或显式上下文字段提取 `ContextUsageSnapshot`。
-pub(super) fn extract_context_usage(v: &Value) -> Option<ContextUsageSnapshot> {
+/// 仅从 CLI 真实上报的 JSON 字段提取自动压缩阈值（`auto_compact_window`），绝不硬编码编造默认比例。
+pub(super) fn extract_auto_compact_window(v: &Value) -> Option<u64> {
+    const DIRECT_KEYS: [&str; 6] = [
+        "autoCompactWindow",
+        "auto_compact_window",
+        "autoCompactThreshold",
+        "auto_compact_threshold",
+        "autoCompactTokens",
+        "auto_compact_tokens",
+    ];
+    for key in DIRECT_KEYS {
+        if let Some(w) = v.get(key).and_then(Value::as_u64).filter(|&w| w > 0) {
+            return Some(w);
+        }
+    }
+    for container_key in [
+        "autoCompact",
+        "auto_compact",
+        "context",
+        "contextUsage",
+        "context_usage",
+    ] {
+        if let Some(obj) = v.get(container_key).and_then(Value::as_object) {
+            for key in [
+                "window",
+                "threshold",
+                "tokens",
+                "autoCompactWindow",
+                "auto_compact_window",
+                "autoCompactThreshold",
+                "auto_compact_threshold",
+            ] {
+                if let Some(w) = obj.get(key).and_then(Value::as_u64).filter(|&w| w > 0) {
+                    return Some(w);
+                }
+            }
+        }
+    }
+    if let Some(mu) = v.get("modelUsage").and_then(Value::as_object) {
+        for entry in mu.values() {
+            for key in DIRECT_KEYS {
+                if let Some(w) = entry.get(key).and_then(Value::as_u64).filter(|&w| w > 0) {
+                    return Some(w);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 从 `result` 或 `get_context_usage` 响应提取结构化分项明细 JSON（如 `breakdown` / `categories`）。
+pub(super) fn extract_context_breakdown_json(v: &Value) -> Option<String> {
+    if let Some(bd) = v.get("breakdown") {
+        let non_empty = match bd {
+            Value::Object(map) => !map.is_empty(),
+            Value::Array(arr) => !arr.is_empty(),
+            _ => false,
+        };
+        if non_empty {
+            return serde_json::to_string(bd).ok();
+        }
+    }
+    let mut summary = serde_json::Map::new();
+    for key in ["categories", "mcpTools", "memoryFiles", "agents", "sections"] {
+        if let Some(val) = v.get(key) {
+            let non_empty = match val {
+                Value::Array(arr) => !arr.is_empty(),
+                Value::Object(map) => !map.is_empty(),
+                _ => false,
+            };
+            if non_empty {
+                summary.insert(key.to_string(), val.clone());
+            }
+        }
+    }
+    if summary.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&Value::Object(summary)).ok()
+    }
+}
+
+/// 从 `result` 帧的 `modelUsage` 或显式上下文字段提取 `ContextUsageSnapshot`，
+/// 并透传缓存的真实 `auto_compact_window`（未上报时保持 `None`，绝不编造默认比例）。
+pub(super) fn extract_context_usage_with_cache(
+    v: &Value,
+    cached_auto_compact_window: Option<u64>,
+) -> Option<ContextUsageSnapshot> {
+    let auto_compact_window = extract_auto_compact_window(v).or(cached_auto_compact_window);
+    let breakdown_json = extract_context_breakdown_json(v);
+
     if let Some(mu) = v.get("modelUsage").and_then(Value::as_object) {
         let mut max_window = 0u64;
         let mut input_total = 0u64;
@@ -76,10 +165,10 @@ pub(super) fn extract_context_usage(v: &Value) -> Option<ContextUsageSnapshot> {
             return Some(ContextUsageSnapshot {
                 used_tokens: used,
                 context_window: max_window,
-                auto_compact_window: None,
+                auto_compact_window,
                 cache_read_tokens: cache_read,
                 cache_write_tokens: cache_write,
-                breakdown_json: None,
+                breakdown_json,
             });
         }
     }
@@ -119,14 +208,41 @@ pub(super) fn extract_context_usage(v: &Value) -> Option<ContextUsageSnapshot> {
     Some(ContextUsageSnapshot {
         used_tokens: used,
         context_window: ctx_win,
-        auto_compact_window: v
-            .get("autoCompactWindow")
-            .or_else(|| v.get("auto_compact_window"))
-            .and_then(Value::as_u64),
+        auto_compact_window,
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
-        breakdown_json: None,
+        breakdown_json,
     })
+}
+
+/// 判断 `user` 帧是否为真实顶层用户消息文件检查点（排除 `tool_result`、`isMeta`、`isSynthetic` 与子代理帧）。
+fn extract_user_checkpoint_uuid(v: &Value, parent_tool_use_id: Option<&str>) -> Option<String> {
+    if parent_tool_use_id.is_some() {
+        return None;
+    }
+    if v.get("isMeta").and_then(Value::as_bool).unwrap_or(false)
+        || v.get("isSynthetic")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || v.get("sourceToolUseID")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+    if let Some(arr) = v.pointer("/message/content").and_then(Value::as_array) {
+        if arr
+            .iter()
+            .any(|blk| blk.get("type").and_then(Value::as_str) == Some("tool_result"))
+        {
+            return None;
+        }
+    }
+    v.get("uuid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 /// 从 `system/init` 帧中解析命令列表（兼容对象数组与字符串数组），并统一执行 `mcp_prompt` 归类。
@@ -410,6 +526,9 @@ pub(super) async fn handle_stdout_json_line(
             let turn_id = core.current_turn_id();
             match subtype {
                 "init" => {
+                    if let Some(acw) = extract_auto_compact_window(v) {
+                        core.set_cached_auto_compact_window(acw);
+                    }
                     let cmds = parse_system_init_commands(v);
                     if !cmds.is_empty() {
                         core.hub.emit(AgentEvent::CommandsUpdated(cmds));
@@ -454,27 +573,68 @@ pub(super) async fn handle_stdout_json_line(
                 }
                 "status" => {
                     if v.get("status").and_then(Value::as_str) == Some("compacting") {
-                        core.hub.emit(AgentEvent::ThinkingDelta(TextChunkEvent {
-                            turn_id,
-                            subagent_id: None,
-                            delta: "正在压缩 Claude Code 会话上下文...\n".to_string(),
-                        }));
+                        let pre_tokens = v
+                            .pointer("/compact_metadata/pre_tokens")
+                            .or_else(|| v.pointer("/compact_metadata/preTokens"))
+                            .or_else(|| v.get("pre_tokens"))
+                            .or_else(|| v.get("preTokens"))
+                            .and_then(Value::as_u64);
+                        core.hub
+                            .emit(AgentEvent::CompactionStatus(CompactionStatusEvent {
+                                phase: CompactionPhase::Started,
+                                summary: None,
+                                error: None,
+                                pre_tokens,
+                                post_tokens: None,
+                            }));
                     }
                 }
                 "compact_boundary" => {
                     let trigger = v
                         .pointer("/compact_metadata/trigger")
+                        .or_else(|| v.get("trigger"))
                         .and_then(Value::as_str)
                         .unwrap_or("manual");
                     let pre_tokens = v
                         .pointer("/compact_metadata/pre_tokens")
+                        .or_else(|| v.pointer("/compact_metadata/preTokens"))
+                        .or_else(|| v.get("pre_tokens"))
+                        .or_else(|| v.get("preTokens"))
                         .and_then(Value::as_u64);
-                    let msg = match pre_tokens {
-                        Some(tok) => format!(
-                            "已完成会话上下文压缩（触发方式: {trigger}，压缩前约 {tok} tokens）。\n"
-                        ),
-                        None => format!("已完成会话上下文压缩（触发方式: {trigger}）。\n"),
-                    };
+                    let post_tokens = v
+                        .pointer("/compact_metadata/post_tokens")
+                        .or_else(|| v.pointer("/compact_metadata/postTokens"))
+                        .or_else(|| v.get("post_tokens"))
+                        .or_else(|| v.get("postTokens"))
+                        .and_then(Value::as_u64);
+                    let err_msg = v
+                        .pointer("/compact_metadata/error")
+                        .or_else(|| v.get("error"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            v.get("is_error")
+                                .and_then(Value::as_bool)
+                                .filter(|&b| b)
+                                .map(|_| "Claude Code 上下文压缩失败".to_string())
+                        });
+                    let explicit_summary = v
+                        .pointer("/compact_metadata/summary")
+                        .or_else(|| v.get("summary"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let summary = explicit_summary.or_else(|| {
+                        Some(match pre_tokens {
+                            Some(tok) => format!(
+                                "已完成会话上下文压缩（触发方式: {trigger}，压缩前约 {tok} tokens）"
+                            ),
+                            None => format!("已完成会话上下文压缩（触发方式: {trigger}）"),
+                        })
+                    });
                     if let Some(cur) = core
                         .active_turn
                         .lock()
@@ -482,12 +642,26 @@ pub(super) async fn handle_stdout_json_line(
                         .as_mut()
                     {
                         cur.saw_local_or_compact_output = true;
+                        cur.saw_compaction_terminal = true;
                     }
-                    core.hub.emit(AgentEvent::TextDelta(TextChunkEvent {
-                        turn_id,
-                        subagent_id: None,
-                        delta: msg,
-                    }));
+                    let comp_ev = if let Some(err) = err_msg {
+                        CompactionStatusEvent {
+                            phase: CompactionPhase::Failed,
+                            summary: None,
+                            error: Some(err),
+                            pre_tokens,
+                            post_tokens,
+                        }
+                    } else {
+                        CompactionStatusEvent {
+                            phase: CompactionPhase::Completed,
+                            summary,
+                            error: None,
+                            pre_tokens,
+                            post_tokens,
+                        }
+                    };
+                    core.hub.emit(AgentEvent::CompactionStatus(comp_ev));
                 }
                 "local_command_output" => {
                     if let Some(raw_content) = v.get("content").and_then(Value::as_str) {
@@ -509,7 +683,23 @@ pub(super) async fn handle_stdout_json_line(
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    if v.get("status").and_then(Value::as_str) == Some("compacting") {
+                        let pre_tokens = v
+                            .pointer("/compact_metadata/pre_tokens")
+                            .or_else(|| v.get("pre_tokens"))
+                            .or_else(|| v.get("preTokens"))
+                            .and_then(Value::as_u64);
+                        core.hub
+                            .emit(AgentEvent::CompactionStatus(CompactionStatusEvent {
+                                phase: CompactionPhase::Started,
+                                summary: None,
+                                error: None,
+                                pre_tokens,
+                                post_tokens: None,
+                            }));
+                    }
+                }
             }
         }
         "stream_event" => {
@@ -662,6 +852,22 @@ pub(super) async fn handle_stdout_json_line(
                 &mut streamed_thinking,
             );
 
+            // 捕获顶层人类 user 帧真实 `uuid` 作为原生文件检查点锚点
+            if ev_type == "user" && !saw_local_out {
+                if let Some(cp_uuid) = extract_user_checkpoint_uuid(v, parent_tool_use_id) {
+                    if core.record_checkpoint_once(&cp_uuid) {
+                        core.hub.emit(AgentEvent::CheckpointRecorded(CheckpointRef {
+                            checkpoint_id: cp_uuid.clone(),
+                            turn_id: turn_id.clone(),
+                            user_message_id: Some(cp_uuid),
+                            fingerprint: None,
+                            occurrence: None,
+                            includes_files: core.file_checkpointing_enabled,
+                        }));
+                    }
+                }
+            }
+
             {
                 let mut active = core.active_turn.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(cur) = active.as_mut() {
@@ -702,7 +908,15 @@ pub(super) async fn handle_stdout_json_line(
                         .unwrap_or(0),
                 }));
             }
-            if let Some(ctx_snap) = extract_context_usage(v) {
+            let mut needs_usage_breakdown = false;
+            if let Some(acw) = extract_auto_compact_window(v) {
+                core.set_cached_auto_compact_window(acw);
+            }
+            if let Some(ctx_snap) =
+                extract_context_usage_with_cache(v, core.cached_auto_compact_window())
+            {
+                needs_usage_breakdown = ctx_snap.breakdown_json.is_none();
+                core.set_last_context_usage_snapshot(ctx_snap.clone());
                 core.hub.emit(AgentEvent::ContextUsage(ctx_snap));
             }
 
@@ -842,7 +1056,286 @@ pub(super) async fn handle_stdout_json_line(
                 },
             )
             .await;
+
+            // 若 result 未包含上下文分项明细且 CLI 支持 get_context_usage，则异步补充查询（绝不阻塞 stdout 读循环）
+            if needs_usage_breakdown
+                && core.supports_get_context_usage.load(Ordering::SeqCst)
+                && core.alive.load(Ordering::SeqCst)
+                && !core.closing.load(Ordering::SeqCst)
+            {
+                let refresh_core = Arc::clone(core);
+                tokio::spawn(async move {
+                    super::native_ops::refresh_context_usage_if_supported(&refresh_core).await;
+                });
+            }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_v3::ClaudeWarmSession;
+    use zf_contracts::zeroflow_runtime::types::CompactionPhase;
+
+    fn drain_events(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    ) -> Vec<AgentEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn parses_init_auto_compact_window_and_compaction_boundary_events() {
+        let session = ClaudeWarmSession::new_for_unit_test("t-proto-1", "u-proto-1", None);
+        let mut rx = session.event_rx.lock().await.take().unwrap();
+
+        // 1. system/init 上报真实 autoCompactThreshold，并在后续 result 发射 ContextUsage 时透出
+        let init_frame = json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "sid-init-1",
+            "autoCompactThreshold": 160000
+        });
+        handle_stdout_json_line(&session.core, &init_frame, &init_frame.to_string()).await;
+
+        let result_frame = json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "done",
+            "modelUsage": {
+                "claude-sonnet-4-5": {
+                    "inputTokens": 40000,
+                    "outputTokens": 2000,
+                    "cacheReadInputTokens": 1000,
+                    "cacheCreationInputTokens": 500,
+                    "contextWindow": 200000
+                }
+            },
+            "user_message_uuids": ["u-proto-1"]
+        });
+        handle_stdout_json_line(&session.core, &result_frame, &result_frame.to_string()).await;
+
+        let evs = drain_events(&mut rx);
+        let ctx = evs
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ContextUsage(s) => Some(s),
+                _ => None,
+            })
+            .expect("result 帧应发射 ContextUsage");
+        assert_eq!(ctx.context_window, 200_000);
+        assert_eq!(
+            ctx.auto_compact_window,
+            Some(160_000),
+            "应透传 system/init 上报的真实 autoCompactThreshold"
+        );
+
+        // 2. system status: "compacting" -> CompactionStatus(Started)
+        let compacting_frame = json!({
+            "type": "system",
+            "subtype": "status",
+            "status": "compacting"
+        });
+        handle_stdout_json_line(
+            &session.core,
+            &compacting_frame,
+            &compacting_frame.to_string(),
+        )
+        .await;
+
+        // 3. system subtype: "compact_boundary" -> CompactionStatus(Completed)
+        let boundary_frame = json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "compact_metadata": {
+                "trigger": "auto",
+                "pre_tokens": 158000,
+                "post_tokens": 24000
+            }
+        });
+        handle_stdout_json_line(
+            &session.core,
+            &boundary_frame,
+            &boundary_frame.to_string(),
+        )
+        .await;
+
+        let comp_evs: Vec<_> = drain_events(&mut rx)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::CompactionStatus(st) => Some(st),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            comp_evs.len(),
+            2,
+            "应按序发射 Started 与 Completed 两条 CompactionStatus: {comp_evs:?}"
+        );
+        assert_eq!(comp_evs[0].phase, CompactionPhase::Started);
+        assert_eq!(comp_evs[1].phase, CompactionPhase::Completed);
+        assert_eq!(comp_evs[1].pre_tokens, Some(158_000));
+        assert_eq!(comp_evs[1].post_tokens, Some(24_000));
+
+        // 4. 未上报 autoCompactThreshold 的会话，ContextUsage.auto_compact_window 必须为 None（严禁编造）
+        let session_plain = ClaudeWarmSession::new_for_unit_test("t-proto-2", "u-proto-2", None);
+        let mut rx_plain = session_plain.event_rx.lock().await.take().unwrap();
+        let plain_result = json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "ok",
+            "modelUsage": {
+                "claude-sonnet-4-5": {
+                    "inputTokens": 1000,
+                    "outputTokens": 200,
+                    "contextWindow": 200000
+                }
+            },
+            "user_message_uuids": ["u-proto-2"]
+        });
+        handle_stdout_json_line(
+            &session_plain.core,
+            &plain_result,
+            &plain_result.to_string(),
+        )
+        .await;
+        let plain_evs = drain_events(&mut rx_plain);
+        let plain_ctx = plain_evs
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ContextUsage(s) => Some(s),
+                _ => None,
+            })
+            .expect("应发射 ContextUsage");
+        assert_eq!(
+            plain_ctx.auto_compact_window, None,
+            "未上报阈值时严禁编造默认 auto_compact_window"
+        );
+
+        // 5. 验证 snake_case `auto_compact_window` 与 `compact_boundary` 失败态发射 CompactionPhase::Failed
+        let init_snake = json!({
+            "type": "system",
+            "subtype": "init",
+            "auto_compact_window": 175000
+        });
+        handle_stdout_json_line(&session_plain.core, &init_snake, &init_snake.to_string()).await;
+        assert_eq!(session_plain.core.cached_auto_compact_window(), Some(175_000));
+
+        let failed_boundary = json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "is_error": true,
+            "error": "compaction quota exceeded"
+        });
+        handle_stdout_json_line(
+            &session_plain.core,
+            &failed_boundary,
+            &failed_boundary.to_string(),
+        )
+        .await;
+        let failed_evs: Vec<_> = drain_events(&mut rx_plain)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::CompactionStatus(st) => Some(st),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed_evs.len(), 1);
+        assert_eq!(failed_evs[0].phase, CompactionPhase::Failed);
+        assert_eq!(
+            failed_evs[0].error.as_deref(),
+            Some("compaction quota exceeded")
+        );
+    }
+
+    #[tokio::test]
+    async fn captures_user_message_uuid_as_file_checkpoint() {
+        let session = ClaudeWarmSession::new_for_unit_test("t-cp-1", "u-cp-1", None);
+        let mut rx = session.event_rx.lock().await.take().unwrap();
+
+        // 1. 合法顶层用户消息帧（带 uuid）-> CheckpointRecorded { includes_files: true }
+        let user_frame = json!({
+            "type": "user",
+            "uuid": "550e8400-e29b-41d4-a716-446655440000",
+            "parent_tool_use_id": null,
+            "message": {
+                "role": "user",
+                "content": [{ "type": "text", "text": "重构模块" }]
+            }
+        });
+        handle_stdout_json_line(&session.core, &user_frame, &user_frame.to_string()).await;
+
+        // 重复相同 uuid 不得重复发射
+        handle_stdout_json_line(&session.core, &user_frame, &user_frame.to_string()).await;
+
+        // 2. tool_result / isMeta / 子代理 user 帧不得误发射 CheckpointRecorded
+        let tool_res_frame = json!({
+            "type": "user",
+            "uuid": "uuid-tool-res",
+            "message": {
+                "role": "user",
+                "content": [{ "type": "tool_result", "tool_use_id": "call-1", "content": "ok" }]
+            }
+        });
+        handle_stdout_json_line(&session.core, &tool_res_frame, &tool_res_frame.to_string()).await;
+
+        let meta_frame = json!({
+            "type": "user",
+            "uuid": "uuid-meta",
+            "isMeta": true,
+            "message": {
+                "role": "user",
+                "content": [{ "type": "text", "text": "skill injection" }]
+            }
+        });
+        handle_stdout_json_line(&session.core, &meta_frame, &meta_frame.to_string()).await;
+
+        let subagent_user_frame = json!({
+            "type": "user",
+            "uuid": "uuid-subagent",
+            "parent_tool_use_id": "toolu_parent_99",
+            "message": {
+                "role": "user",
+                "content": [{ "type": "text", "text": "subtask prompt" }]
+            }
+        });
+        handle_stdout_json_line(
+            &session.core,
+            &subagent_user_frame,
+            &subagent_user_frame.to_string(),
+        )
+        .await;
+
+        let checkpoints: Vec<_> = drain_events(&mut rx)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::CheckpointRecorded(cp) => Some(cp),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            checkpoints.len(),
+            1,
+            "仅顶层用户消息 uuid 应发射唯一一次 CheckpointRecorded: {checkpoints:?}"
+        );
+        assert_eq!(
+            checkpoints[0].checkpoint_id,
+            "550e8400-e29b-41d4-a716-446655440000"
+        );
+        assert_eq!(checkpoints[0].turn_id, "t-cp-1");
+        assert_eq!(
+            checkpoints[0].user_message_id.as_deref(),
+            Some("550e8400-e29b-41d4-a716-446655440000")
+        );
+        assert!(checkpoints[0].fingerprint.is_none());
+        assert!(checkpoints[0].occurrence.is_none());
+        assert!(checkpoints[0].includes_files);
     }
 }
