@@ -23,7 +23,8 @@ import { createPortal } from "react-dom";
 import { ArrowUp, Loader2, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { SideQuestionMode, SideQuestionOutcome, SideQuestionTurn } from "../../types";
-import { useImeCompositionGuard } from "../../utils/ime";
+import { isNativeImeKeyEvent, useImeCompositionGuard } from "../../utils/ime";
+import { toast } from "../ui";
 import { isTopModal, registerModal } from "../ui/modalStack";
 import { MarkdownContent } from "./MarkdownContent";
 
@@ -53,6 +54,7 @@ interface PopoverPosition {
   bottom: number;
   right?: number;
   left?: number;
+  maxHeight: number;
 }
 
 export function SideQuestionPopover({
@@ -69,24 +71,28 @@ export function SideQuestionPopover({
   const [draft, setDraft] = useState("");
   const [asking, setAsking] = useState(false);
   const [resolvedRoute, setResolvedRoute] = useState<SideQuestionMode | null>(null);
-  const [pos, setPos] = useState<PopoverPosition>({ bottom: 84, right: 24 });
+  const [pos, setPos] = useState<PopoverPosition>({ bottom: 84, right: 24, maxHeight: 460 });
 
   const panelRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const entriesRef = useRef<SideQuestionEntry[]>([]);
+  const askingRef = useRef(false);
   const reqSeqRef = useRef(0);
   const lastInitialIdRef = useRef<number>(0);
   const modalIdRef = useRef<symbol>(Symbol("side-question-popover"));
   const ime = useImeCompositionGuard();
+  const isImeComposing = ime.isComposing;
 
   entriesRef.current = entries;
 
   const computePosition = useCallback((): PopoverPosition => {
     if (typeof window === "undefined") {
-      return { bottom: 84, right: 24 };
+      return { bottom: 84, right: 24, maxHeight: 460 };
     }
     const margin = 12;
+    const sideOffset = 8;
+    const viewportMax = Math.max(180, Math.min(520, window.innerHeight - margin * 2));
     const width = Math.min(420, window.innerWidth - margin * 2);
     const anchorEl = anchorRef?.current;
     if (anchorEl) {
@@ -96,27 +102,34 @@ export function SideQuestionPopover({
           margin,
           Math.min(Math.round(rect.right - width), window.innerWidth - width - margin)
         );
-        const bottom = Math.max(
-          margin,
-          Math.min(Math.round(window.innerHeight - rect.top + 8), window.innerHeight - 240)
-        );
-        return { bottom, left };
+        const spaceAbove = Math.round(rect.top - margin - sideOffset);
+        // 上方空间充足时紧贴输入栏顶部并按可用空间钳制高度；矮窗口/高输入栏时贴底防标题栏顶出视口顶部
+        if (spaceAbove >= 220) {
+          return {
+            bottom: Math.round(window.innerHeight - rect.top + sideOffset),
+            left,
+            maxHeight: Math.min(viewportMax, spaceAbove),
+          };
+        }
+        return {
+          bottom: margin,
+          left,
+          maxHeight: viewportMax,
+        };
       }
     }
-    return { bottom: 84, right: 24 };
+    const fallbackBottom = Math.min(84, Math.max(margin, window.innerHeight - viewportMax - margin));
+    return {
+      bottom: fallbackBottom,
+      right: 24,
+      maxHeight: Math.max(180, Math.min(viewportMax, window.innerHeight - fallbackBottom - margin)),
+    };
   }, [anchorRef]);
 
   // 关闭或切换会话时立即释放支线上下文，确保关闭即弃、零串台
   useEffect(() => {
-    if (!open) {
-      reqSeqRef.current += 1;
-      setEntries([]);
-      setDraft("");
-      setAsking(false);
-      setResolvedRoute(null);
-      return;
-    }
     reqSeqRef.current += 1;
+    askingRef.current = false;
     setEntries([]);
     setDraft("");
     setAsking(false);
@@ -134,6 +147,8 @@ export function SideQuestionPopover({
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      // 中文/日文输入法选词期间按 Esc 仅取消候选框，绝不误关浮层销毁支线历史
+      if (isNativeImeKeyEvent(e) || isImeComposing()) return;
       if (!isTopModal(modalIdRef.current)) return;
       e.preventDefault();
       e.stopPropagation();
@@ -149,7 +164,7 @@ export function SideQuestionPopover({
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("resize", onResize);
     };
-  }, [open, onClose, computePosition]);
+  }, [open, onClose, computePosition, isImeComposing]);
 
   useEffect(() => {
     const el = bodyRef.current;
@@ -161,6 +176,11 @@ export function SideQuestionPopover({
     async (rawQuestion: string) => {
       const clean = rawQuestion.trim();
       if (!clean) return;
+      // 严禁在上一条支线回答返回前并发插入新问题，杜绝孤儿用户气泡与错乱 history
+      if (askingRef.current) {
+        toast.info(t("runtimeV3.sideQuestion.asking"));
+        return;
+      }
       const history: SideQuestionTurn[] = entriesRef.current
         .filter((item) => !item.isError)
         .map((item) => ({
@@ -168,6 +188,7 @@ export function SideQuestionPopover({
           content: item.content,
         }));
       const seq = ++reqSeqRef.current;
+      askingRef.current = true;
       const userEntry: SideQuestionEntry = {
         id: `btw-u-${Date.now()}-${seq}`,
         role: "user",
@@ -203,6 +224,7 @@ export function SideQuestionPopover({
         ]);
       } finally {
         if (seq === reqSeqRef.current) {
+          askingRef.current = false;
           setAsking(false);
           window.requestAnimationFrame(() => {
             inputRef.current?.focus();
@@ -210,7 +232,7 @@ export function SideQuestionPopover({
         }
       }
     },
-    [onAsk]
+    [onAsk, t]
   );
 
   // 通过 `/btw <问题>` 打开时自动发起首轮支线提问
@@ -252,6 +274,7 @@ export function SideQuestionPopover({
     bottom: pos.bottom,
     left: pos.left,
     right: pos.right,
+    maxHeight: pos.maxHeight,
   };
 
   return createPortal(

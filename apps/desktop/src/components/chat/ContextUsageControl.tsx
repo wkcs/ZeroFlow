@@ -21,7 +21,7 @@ import { createPortal } from "react-dom";
 import { AlertCircle, Check, Loader2, Minimize2 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { CompactionStatusEvent, ContextUsageSnapshot } from "../../types";
-import { useImeCompositionGuard } from "../../utils/ime";
+import { isNativeImeKeyEvent, useImeCompositionGuard } from "../../utils/ime";
 import { Switch } from "../ui";
 import { isTopModal, registerModal } from "../ui/modalStack";
 import {
@@ -44,7 +44,7 @@ export interface ContextUsageControlProps {
   compacting?: boolean;
   togglingAutoCompaction?: boolean;
   disabled?: boolean;
-  onCompact?: (instructions?: string | null) => Promise<void> | void;
+  onCompact?: (instructions?: string | null) => Promise<boolean | void> | boolean | void;
   onToggleAutoCompaction?: (enabled: boolean) => Promise<void> | void;
 }
 
@@ -81,6 +81,7 @@ export function ContextUsageControl({
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const modalIdRef = useRef<symbol>(Symbol("context-usage-popover"));
   const ime = useImeCompositionGuard();
+  const isImeComposing = ime.isComposing;
 
   const canRender =
     Boolean(visible) && contextUsage !== null && contextUsage.context_window > 0;
@@ -178,6 +179,8 @@ export function ContextUsageControl({
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      // 中文/日文输入法候选词组合态按 Esc 仅取消选词，严禁误关浮层
+      if (isNativeImeKeyEvent(e) || isImeComposing()) return;
       if (!isTopModal(modalIdRef.current)) return;
       e.preventDefault();
       e.stopPropagation();
@@ -206,17 +209,19 @@ export function ContextUsageControl({
       window.removeEventListener("scroll", onViewportChange, true);
       window.removeEventListener("resize", onViewportChange);
     };
-  }, [open, computeCoords]);
+  }, [open, computeCoords, isImeComposing]);
 
-  const handleTriggerCompact = useCallback(() => {
+  const handleTriggerCompact = useCallback(async () => {
     if (!onCompact || isCompactionRunning || disabled) return;
     const clean = canCompactWithInstructions ? instructions.trim() : "";
-    const result = onCompact(clean || null);
-    if (clean) {
-      setInstructions("");
-    }
-    if (result && typeof (result as Promise<unknown>).catch === "function") {
-      void (result as Promise<unknown>).catch(() => {});
+    try {
+      const result = await onCompact(clean || null);
+      // 仅压缩调用成功完成时清空侧重点输入框，失败时保留用户输入便于修改重试
+      if (result !== false && clean) {
+        setInstructions("");
+      }
+    } catch {
+      // 失败保留输入内容，错误提示由上层统一处理
     }
   }, [onCompact, isCompactionRunning, disabled, canCompactWithInstructions, instructions]);
 
@@ -225,7 +230,7 @@ export function ContextUsageControl({
       if (ime.isImeEvent(e)) return;
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        handleTriggerCompact();
+        void handleTriggerCompact();
       }
     },
     [ime, handleTriggerCompact]

@@ -25,12 +25,18 @@ import { toast } from "../ui";
 import type { ChatAttachment } from "./chatTypes";
 import {
   getFlowRuntimeV3StreamSeq,
+  getFlowSessionSnapshot,
   setQueuedMessages as storeSetQueuedMessages,
+  storeApplyRuntimeV3Delta,
   storeHydrateRuntimeV3State,
   type FlowSessionSnapshot,
 } from "./flowSessionStore";
 import type { UndoAssistantPayload } from "./MessagesTimeline";
-import { resolveTimelineActionAvailability } from "./runtimeV3Capabilities";
+import {
+  createStickyForceTracker,
+  resolveTimelineActionAvailability,
+  type StickyForceTracker,
+} from "./runtimeV3Capabilities";
 import type { SideQuestionInitialPrompt } from "./SideQuestionPopover";
 
 export { resolveTimelineActionAvailability };
@@ -48,6 +54,7 @@ type PendingRewindRequest =
       transcriptItemId: number;
       newText: string;
       attachments: ChatAttachment[];
+      resolveEdit?: (confirmed: boolean) => void;
     };
 
 export interface UseFlowRuntimeV3ActionsParams {
@@ -96,24 +103,39 @@ export function useFlowRuntimeV3Actions({
   );
 
   const activeSessionKeyRef = useRef(sessionKey);
-  const hydrateSeqRef = useRef(0);
+  const forceTrackerRef = useRef<StickyForceTracker>(createStickyForceTracker());
+  const pendingRewindRef = useRef<PendingRewindRequest | null>(null);
   const sidePromptSeqRef = useRef(0);
   const mountedRef = useRef(true);
 
+  pendingRewindRef.current = pendingRewind;
+
+  const settlePendingEdit = useCallback((confirmed: boolean) => {
+    const cur = pendingRewindRef.current;
+    if (cur && cur.kind === "edit" && cur.resolveEdit) {
+      const resolve = cur.resolveEdit;
+      cur.resolveEdit = undefined;
+      resolve(confirmed);
+    }
+  }, []);
+
   useEffect(() => {
     activeSessionKeyRef.current = sessionKey;
+    forceTrackerRef.current.reset();
+    settlePendingEdit(false);
     setV3StateLoaded(false);
     setPendingRewind(null);
     setSideQuestionOpen(false);
     setSideQuestionInitial(null);
-  }, [sessionKey]);
+  }, [sessionKey, settlePendingEdit]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      settlePendingEdit(false);
     };
-  }, []);
+  }, [settlePendingEdit]);
 
   const activeCapabilities = useMemo<RuntimeCapability | null>(() => {
     const rt = runtimeConfigs.find((r) => r.runtime_id === runtimeChoice);
@@ -136,9 +158,10 @@ export function useFlowRuntimeV3Actions({
   // 运行时切换或能力降级时，立即收起不再受支持的回退弹窗或支线浮层
   useEffect(() => {
     if (!availability.canRewind && pendingRewind !== null) {
+      settlePendingEdit(false);
       setPendingRewind(null);
     }
-  }, [availability.canRewind, pendingRewind]);
+  }, [availability.canRewind, pendingRewind, settlePendingEdit]);
 
   useEffect(() => {
     if (!availability.canAskSideQuestion && sideQuestionOpen) {
@@ -151,17 +174,22 @@ export function useFlowRuntimeV3Actions({
     async (force = false) => {
       if (!flowId) return;
       const reqKey = sessionKey;
-      const seq = ++hydrateSeqRef.current;
+      const { seq } = forceTrackerRef.current.begin(force);
       const snapshotSeq = getFlowRuntimeV3StreamSeq(reqKey);
       try {
         const state = await hostApi.getFlowRuntimeV3State(flowId);
-        if (!mountedRef.current || seq !== hydrateSeqRef.current || activeSessionKeyRef.current !== reqKey) {
+        if (!mountedRef.current || activeSessionKeyRef.current !== reqKey) {
           return;
         }
-        storeHydrateRuntimeV3State(reqKey, state, { force, snapshotSeq });
+        // 仅当本请求仍是最新序号时消费粘性 force 标记，防止并发 flow-updated 冲掉 /clear 或回退重置
+        const appliedForce = forceTrackerRef.current.consumeIfLatest(seq);
+        if (appliedForce === null) {
+          return;
+        }
+        storeHydrateRuntimeV3State(reqKey, state, { force: appliedForce, snapshotSeq });
         setV3StateLoaded(true);
       } catch {
-        // 静默容错，不阻塞主对话加载
+        // 静默容错，不阻塞主对话加载（保留挂起 force 标记供下次刷新重试）
       }
     },
     [flowId, hostApi, sessionKey]
@@ -225,23 +253,51 @@ export function useFlowRuntimeV3Actions({
   );
 
   const handleCompactSession = useCallback(
-    async (instructions?: string | null) => {
-      if (!flowId || compacting) return;
+    async (instructions?: string | null): Promise<boolean> => {
+      if (!flowId || compacting) return false;
       const cleanInstructions = instructions?.trim() || null;
       setCompacting(true);
       try {
         await hostApi.compactOrchestratorSession(flowId, cleanInstructions);
         toast.ok(t("runtimeV3.compaction.completed"));
         await refreshRuntimeV3State(false);
+        return true;
       } catch (err) {
-        toast.err(err instanceof Error ? err.message : String(err));
+        const errMsg = err instanceof Error ? err.message : String(err);
+        // 若流式压缩状态仍停留在 started/delta，补写 failed 终态，防止进度环按钮永久旋转
+        const curPhase = getFlowSessionSnapshot(sessionKey).compactionStatus?.phase;
+        if (curPhase === "started" || curPhase === "delta") {
+          storeApplyRuntimeV3Delta(sessionKey, {
+            flow_id: flowId,
+            channel: "orchestrator",
+            node_key: "_orchestrator",
+            role: "compaction_status",
+            runtime_id: runtimeChoice || "runtime",
+            model_id: null,
+            call_id: null,
+            tool_name: null,
+            tool_input: null,
+            is_error: true,
+            content: JSON.stringify({
+              phase: "failed",
+              summary: null,
+              error: errMsg,
+              pre_tokens: null,
+              post_tokens: null,
+              updated_at: new Date().toISOString(),
+            }),
+            subagent_id: null,
+          });
+        }
+        toast.err(errMsg);
+        return false;
       } finally {
         if (mountedRef.current) {
           setCompacting(false);
         }
       }
     },
-    [flowId, compacting, hostApi, refreshRuntimeV3State, t]
+    [flowId, compacting, hostApi, refreshRuntimeV3State, sessionKey, runtimeChoice, t]
   );
 
   const handleToggleAutoCompaction = useCallback(
@@ -268,29 +324,41 @@ export function useFlowRuntimeV3Actions({
       const targetTranscriptId =
         payload.nextTurnId ?? payload.prevHumanTurn?.id ?? payload.assistantTurnId;
       if (targetTranscriptId <= 0) return;
+      settlePendingEdit(false);
       setPendingRewind({ kind: "undo", payload, targetTranscriptId });
     },
-    [availability.canRewind]
+    [availability.canRewind, settlePendingEdit]
   );
 
   const requestEditHumanTurn = useCallback(
-    (transcriptItemId: number, newText: string, attachments: ChatAttachment[]) => {
-      if (!availability.canEditHumanTurn || transcriptItemId <= 0) return;
-      setPendingRewind({
-        kind: "edit",
-        transcriptItemId,
-        newText,
-        attachments,
+    (
+      transcriptItemId: number,
+      newText: string,
+      attachments: ChatAttachment[]
+    ): Promise<boolean> => {
+      if (!availability.canEditHumanTurn || transcriptItemId <= 0) {
+        return Promise.resolve(false);
+      }
+      settlePendingEdit(false);
+      return new Promise<boolean>((resolve) => {
+        setPendingRewind({
+          kind: "edit",
+          transcriptItemId,
+          newText,
+          attachments,
+          resolveEdit: resolve,
+        });
       });
     },
-    [availability.canEditHumanTurn]
+    [availability.canEditHumanTurn, settlePendingEdit]
   );
 
   const closeRewindModal = useCallback(() => {
     if (!rewinding) {
+      settlePendingEdit(false);
       setPendingRewind(null);
     }
-  }, [rewinding]);
+  }, [rewinding, settlePendingEdit]);
 
   const confirmRewind = useCallback(
     async (revertFiles: boolean) => {
@@ -351,6 +419,12 @@ export function useFlowRuntimeV3Actions({
           return;
         }
 
+        // 回退已真实生效，此时通知行内编辑器关闭并重发编辑后的消息
+        if (req.resolveEdit) {
+          const resolve = req.resolveEdit;
+          req.resolveEdit = undefined;
+          resolve(true);
+        }
         await refreshRuntimeV3State(true);
         await onReloadSession();
         await onResendEdited({
@@ -470,6 +544,16 @@ export function useFlowRuntimeV3Actions({
     setSideQuestionInitial(null);
   }, []);
 
+  const toggleSideQuestion = useCallback(() => {
+    setSideQuestionOpen((prev) => {
+      if (prev) {
+        setSideQuestionInitial(null);
+        return false;
+      }
+      return true;
+    });
+  }, []);
+
   const submitSideQuestion = useCallback(
     async (question: string, history: SideQuestionTurn[]): Promise<SideQuestionOutcome> =>
       hostApi.askSideQuestion(flowId, question, history),
@@ -499,6 +583,7 @@ export function useFlowRuntimeV3Actions({
     handleForkTurn,
     openSideQuestion,
     closeSideQuestion,
+    toggleSideQuestion,
     submitSideQuestion,
   };
 }

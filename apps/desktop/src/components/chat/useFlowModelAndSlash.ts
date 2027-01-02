@@ -66,7 +66,7 @@ export interface ExecuteSlashCommandParams {
   onOpenArtifacts?: () => void;
   onOpenSideQuestion?: (initialQuestion?: string) => void;
   onOpenTurnDiff?: () => void;
-  onCompactSession?: (instructions?: string | null) => Promise<void> | void;
+  onCompactSession?: (instructions?: string | null) => Promise<boolean | void> | boolean | void;
   onBeforeExecutePlugin?: () => boolean;
   notifyOk: (message: string) => void;
   notifyWarn: (message: string) => void;
@@ -260,7 +260,7 @@ interface UseFlowModelAndSlashParams {
   /** Phase 3A：`/diff` 打开原生轮次 Diff 视图（Workflow 与 PlainChat 通用） */
   onOpenTurnDiff?: () => void;
   /** Phase 3A：可选外部接管 `/compact [instructions]` 执行 */
-  onCompactSession?: (instructions?: string | null) => Promise<void> | void;
+  onCompactSession?: (instructions?: string | null) => Promise<boolean | void> | boolean | void;
   onBeforeExecutePlugin?: () => boolean;
 }
 

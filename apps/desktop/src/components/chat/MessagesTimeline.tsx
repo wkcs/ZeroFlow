@@ -57,6 +57,10 @@ import {
 import { ToolDetailView } from "./ToolDetailView";
 import { DispatchPromptCardBody, PromptTracePanel } from "./PromptTracePanel";
 import {
+  findAdjacentDialogTurns,
+  resolveTimelineTurnActions,
+} from "./runtimeV3Capabilities";
+import {
   buildTimelineTurns,
   extractThinkingPreview,
   formatActionRow,
@@ -313,7 +317,7 @@ interface Props {
     transcriptItemId: number,
     newText: string,
     attachments: ChatAttachment[]
-  ) => Promise<void> | void;
+  ) => Promise<boolean | void> | boolean | void;
   onForkTurn?: (transcriptItemId: number) => Promise<void> | void;
   onUndoAssistantTurn?: (payload: UndoAssistantPayload) => Promise<void> | void;
   /** Phase 3A：原生检查点映射（传入后对每轮回退/编辑/分叉做逐条锚点门控） */
@@ -559,7 +563,11 @@ function HumanMessageCard({
   workspaceId?: string;
   flowId?: string;
   highlighted?: boolean;
-  onEdit?: (id: number, newText: string, attachments: ChatAttachment[]) => Promise<void> | void;
+  onEdit?: (
+    id: number,
+    newText: string,
+    attachments: ChatAttachment[]
+  ) => Promise<boolean | void> | boolean | void;
   onCopyLink?: (turnId: number) => void;
   onPreviewAttachment?: (att: ChatAttachment) => void;
 }) {
@@ -614,8 +622,11 @@ function HumanMessageCard({
     if (!onEdit) return;
     setSavingEdit(true);
     try {
-      await onEdit(turn.id, trimmed, turn.attachments);
-      setEditing(false);
+      const confirmed = await onEdit(turn.id, trimmed, turn.attachments);
+      // 仅在确认回退生效（或旧签名无返回值）时收起行内编辑器；取消确认时保留草稿
+      if (confirmed !== false) {
+        setEditing(false);
+      }
     } finally {
       setSavingEdit(false);
     }
@@ -1658,15 +1669,16 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                 />
               );
             }
-            const useCheckpointGate =
-              checkpointByTranscriptId !== undefined && checkpointByTranscriptId !== null;
-            const hasCheckpointFor = (id?: number | null): boolean =>
-              Boolean(useCheckpointGate && id != null && id > 0 && checkpointByTranscriptId[String(id)]);
-
             if (t.role === "human") {
-              const allowEdit =
-                Boolean(onEditHumanTurn) &&
-                (!useCheckpointGate || (hasNativeSession !== false && hasCheckpointFor(t.id)));
+              const { allowEdit } = resolveTimelineTurnActions({
+                role: "human",
+                turnId: t.id,
+                hasEditHandler: Boolean(onEditHumanTurn),
+                hasUndoHandler: false,
+                hasForkHandler: false,
+                hasNativeSession,
+                checkpointByTranscriptId,
+              });
               return (
                 <HumanMessageCard
                   key={t.key}
@@ -1691,37 +1703,28 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                 />
               );
             }
-            const nextPersisted = turns.slice(idx + 1).find((x) => x.id > 0);
-            let prevHuman: UndoAssistantPayload["prevHumanTurn"] = null;
-            for (let j = idx - 1; j >= 0; j--) {
-              if (turns[j].role === "human" && turns[j].id > 0) {
-                prevHuman = {
-                  id: turns[j].id,
-                  content: turns[j].content,
-                  attachments: turns[j].attachments,
-                };
-                break;
-              }
-            }
-            const rewindTargetId = nextPersisted
-              ? nextPersisted.id
-              : prevHuman
-                ? prevHuman.id
-                : t.id;
-            const allowUndo =
-              Boolean(onUndoAssistantTurn) &&
-              (!useCheckpointGate ||
-                (hasNativeSession !== false &&
-                  (hasCheckpointFor(rewindTargetId) ||
-                    (rewindTargetId === t.id && hasCheckpointFor(prevHuman?.id)))));
-            const allowFork =
-              Boolean(onForkTurn) &&
-              (!useCheckpointGate ||
-                (hasNativeSession !== false &&
-                  (!nextPersisted ||
-                    hasCheckpointFor(t.id) ||
-                    hasCheckpointFor(prevHuman?.id) ||
-                    hasCheckpointFor(nextPersisted.id))));
+            const { nextPersisted, prevHuman: prevHumanTurnRaw } = findAdjacentDialogTurns(
+              turns,
+              idx
+            );
+            const prevHuman: UndoAssistantPayload["prevHumanTurn"] = prevHumanTurnRaw
+              ? {
+                  id: prevHumanTurnRaw.id,
+                  content: prevHumanTurnRaw.content,
+                  attachments: prevHumanTurnRaw.attachments,
+                }
+              : null;
+            const { allowUndo, allowFork } = resolveTimelineTurnActions({
+              role: "assistant",
+              turnId: t.id,
+              prevHumanId: prevHuman?.id ?? null,
+              nextTurnId: nextPersisted?.id ?? null,
+              hasEditHandler: false,
+              hasUndoHandler: Boolean(onUndoAssistantTurn),
+              hasForkHandler: Boolean(onForkTurn),
+              hasNativeSession,
+              checkpointByTranscriptId,
+            });
             return (
               <AssistantMessageCard
                 key={t.key}

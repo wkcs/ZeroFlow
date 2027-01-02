@@ -311,3 +311,162 @@ export function parseContextBreakdown(breakdownJson?: string | null): ContextBre
 
   return entries.sort((a, b) => b.tokens - a.tokens);
 }
+
+/** 参与相邻对话轮次定位的最小时间线条目切片（与 `TimelineTurn` 结构兼容）。 */
+export interface DialogTurnLike {
+  id: number;
+  role: "human" | "assistant" | "tool";
+  session_boundary?: boolean;
+  runtime_switch?: unknown;
+}
+
+/** 判断条目是否为非对话分割线（新会话边界或运行时切换分割线）。 */
+export function isNonDialogDividerTurn(turn: DialogTurnLike): boolean {
+  return Boolean(turn.session_boundary) || Boolean(turn.runtime_switch);
+}
+
+/**
+ * 定位指定时间线索引处同纪元的下一条持久化对话轮（`nextPersisted`）与最近前置用户轮（`prevHuman`）。
+ *
+ * - 跳过 `runtime_switch` 与非持久化项（`id <= 0`）或工具项；
+ * - 遇到 `session_boundary`（`/clear` 新会话分割线）立即截止，绝不跨纪元指向不同会话的记录。
+ */
+export function findAdjacentDialogTurns<T extends DialogTurnLike>(
+  turns: readonly T[],
+  index: number
+): { nextPersisted: T | null; prevHuman: T | null } {
+  let nextPersisted: T | null = null;
+  for (let i = index + 1; i < turns.length; i += 1) {
+    const item = turns[i];
+    if (item.session_boundary) break;
+    if (item.runtime_switch) continue;
+    if (item.id > 0 && (item.role === "human" || item.role === "assistant")) {
+      nextPersisted = item;
+      break;
+    }
+  }
+
+  let prevHuman: T | null = null;
+  for (let j = index - 1; j >= 0; j -= 1) {
+    const item = turns[j];
+    if (item.session_boundary) break;
+    if (item.runtime_switch) continue;
+    if (item.role === "human" && item.id > 0) {
+      prevHuman = item;
+      break;
+    }
+  }
+
+  return { nextPersisted, prevHuman };
+}
+
+export interface TimelineTurnActionGateParams {
+  role: "human" | "assistant";
+  turnId: number;
+  prevHumanId?: number | null;
+  nextTurnId?: number | null;
+  hasEditHandler: boolean;
+  hasUndoHandler: boolean;
+  hasForkHandler: boolean;
+  /** 未传（非 v3 兼容调用方）时按 true 处理；显式为 false 时立即隐藏所有依赖原生会话的动作，避免首帧闪烁 */
+  hasNativeSession?: boolean;
+  /** 传入后交由 `resolveTimelineActionAvailability` 按单条记录锚点精确校验 */
+  checkpointByTranscriptId?: Record<string, string> | null;
+}
+
+/**
+ * 时间线单条消息动作门控单一真相源（直接复用 `resolveTimelineActionAvailability`，杜绝重复逻辑）：
+ * - 当 `hasNativeSession === false` 时无论快照是否就绪均立即关闭编辑/回退/分叉，防止首帧瞬时闪烁；
+ * - 当存在 `checkpointByTranscriptId` 时按锚点校验每轮是否可执行原生回退、编辑与分叉。
+ */
+export function resolveTimelineTurnActions(params: TimelineTurnActionGateParams): {
+  allowEdit: boolean;
+  allowUndo: boolean;
+  allowFork: boolean;
+} {
+  const {
+    role,
+    turnId,
+    prevHumanId = null,
+    nextTurnId = null,
+    hasEditHandler,
+    hasUndoHandler,
+    hasForkHandler,
+    hasNativeSession,
+    checkpointByTranscriptId,
+  } = params;
+
+  if (turnId <= 0 || hasNativeSession === false) {
+    return { allowEdit: false, allowUndo: false, allowFork: false };
+  }
+
+  const availability = resolveTimelineActionAvailability(
+    {
+      rewind: hasUndoHandler || hasEditHandler ? "history-only" : "none",
+      supports_fork: hasForkHandler,
+    },
+    true,
+    checkpointByTranscriptId
+  );
+
+  if (role === "human") {
+    return {
+      allowEdit: hasEditHandler && availability.canRewindTranscript(turnId),
+      allowUndo: false,
+      allowFork: false,
+    };
+  }
+
+  const rewindTargetId = nextTurnId ?? prevHumanId ?? turnId;
+  const allowUndo =
+    hasUndoHandler &&
+    availability.canRewindTranscript(
+      rewindTargetId,
+      rewindTargetId === turnId ? prevHumanId : null
+    );
+  const allowFork =
+    hasForkHandler &&
+    availability.canForkTranscript(turnId, {
+      isLatestTurn: nextTurnId == null,
+      prevHumanId,
+      nextTurnId,
+    });
+
+  return { allowEdit: false, allowUndo, allowFork };
+}
+
+/**
+ * 粘性 `force` 水合序号协调器：
+ * 保证 `/clear` 或回退后触发的 `force=true` 不会被并发到达的 `zeroflow://flow-updated`（`force=false`）
+ * 覆盖序号而丢失强制重置语义；仅在最新序号成功落地消费时才复位。
+ */
+export interface StickyForceTracker {
+  begin: (force: boolean) => { seq: number; effectiveForce: boolean };
+  consumeIfLatest: (seq: number) => boolean | null;
+  reset: () => void;
+}
+
+export function createStickyForceTracker(): StickyForceTracker {
+  let latestSeq = 0;
+  let pendingForce = false;
+
+  return {
+    begin(force: boolean) {
+      if (force) {
+        pendingForce = true;
+      }
+      latestSeq += 1;
+      return { seq: latestSeq, effectiveForce: pendingForce };
+    },
+    consumeIfLatest(seq: number) {
+      if (seq !== latestSeq) return null;
+      const appliedForce = pendingForce;
+      pendingForce = false;
+      return appliedForce;
+    },
+    reset() {
+      latestSeq += 1;
+      pendingForce = false;
+    },
+  };
+}

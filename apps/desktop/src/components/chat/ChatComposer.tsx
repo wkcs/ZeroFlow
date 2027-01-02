@@ -188,16 +188,17 @@ interface Props {
   autoCompactionEnabled?: boolean | null;
   compacting?: boolean;
   togglingAutoCompaction?: boolean;
-  onCompactSession?: (instructions?: string | null) => Promise<void> | void;
+  onCompactSession?: (instructions?: string | null) => Promise<boolean | void> | boolean | void;
   onToggleAutoCompaction?: (enabled: boolean) => Promise<void> | void;
   stagedRewind?: StagedRewindState | null;
   stagedRewindBusy?: boolean;
   onUnrevertStagedRewind?: () => Promise<void> | void;
   onCommitStagedRewind?: () => Promise<void> | void;
-  /** Phase 3A：`/btw` 支线问答图标入口（主轮次运行期间同样可用） */
+  /** Phase 3A：`/btw` 支线问答图标入口（主轮次运行期间同样可用，支持点击切换开关） */
   canAskSideQuestion?: boolean;
   sideQuestionOpen?: boolean;
   onOpenSideQuestion?: () => void;
+  onToggleSideQuestion?: () => void;
   /** 供支线浮层定位的输入栏外壳容器引用 */
   composerAnchorRef?: RefObject<HTMLDivElement | null>;
   disabled?: boolean;
@@ -425,6 +426,7 @@ export function ChatComposer({
   canAskSideQuestion,
   sideQuestionOpen = false,
   onOpenSideQuestion,
+  onToggleSideQuestion,
   composerAnchorRef,
   disabled = false,
 }: Props) {
@@ -1994,14 +1996,14 @@ export function ChatComposer({
           </div>
 
           <div className="zf-composer-submit-group">
-            {effectiveCanAskSideQuestion && onOpenSideQuestion && (
+            {effectiveCanAskSideQuestion && (onToggleSideQuestion || onOpenSideQuestion) && (
               <button
                 type="button"
                 className={`zf-btw-icon-trigger ${sideQuestionOpen ? "is-active" : ""}`.trim()}
                 title={t("runtimeV3.sideQuestion.title")}
                 aria-label={t("runtimeV3.sideQuestion.title")}
                 aria-pressed={sideQuestionOpen}
-                onClick={onOpenSideQuestion}
+                onClick={onToggleSideQuestion ?? onOpenSideQuestion}
               >
                 <MessageCircleQuestion size={14} strokeWidth={1.5} aria-hidden="true" />
               </button>

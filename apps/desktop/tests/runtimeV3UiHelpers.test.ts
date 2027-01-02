@@ -16,11 +16,15 @@ import {
 } from "../src/preview/mockRuntimeV3Fixtures";
 import { PLAIN_CHAT_WORKFLOW_ID } from "../src/utils/plainChat";
 import {
+  createStickyForceTracker,
+  findAdjacentDialogTurns,
   formatCompactTokenCount,
   formatContextRingLevel,
   parseContextBreakdown,
   resolveTimelineActionAvailability,
+  resolveTimelineTurnActions,
 } from "../src/components/chat/runtimeV3Capabilities";
+import { isNativeImeKeyEvent } from "../src/utils/ime";
 import type {
   FlowRecord,
   OptionDescriptor,
@@ -513,5 +517,134 @@ describe("formatCompactTokenCount & parseContextBreakdown", () => {
 
     expect(parseContextBreakdown("{invalid-json")).toEqual([]);
     expect(parseContextBreakdown(null)).toEqual([]);
+  });
+});
+
+describe("findAdjacentDialogTurns & resolveTimelineTurnActions", () => {
+  test("nextPersisted 跳过 runtime_switch 分割线，且在 session_boundary 处截断不跨 /clear 纪元", () => {
+    const turns = [
+      { id: 1, role: "human" as const },
+      { id: 2, role: "assistant" as const },
+      { id: 3, role: "assistant" as const, runtime_switch: { from_runtime: "codex", to_runtime: "claude-code", reason: "manual_switch" } },
+      { id: 4, role: "human" as const },
+      { id: 5, role: "assistant" as const },
+      { id: 6, role: "assistant" as const, session_boundary: true },
+      { id: 7, role: "human" as const },
+      { id: 8, role: "assistant" as const },
+    ];
+
+    // 索引 1（id=2）后面紧跟 runtime_switch（id=3），必须跳过它找到真实对话轮 id=4
+    const adjAfterSwitch = findAdjacentDialogTurns(turns, 1);
+    expect(adjAfterSwitch.nextPersisted?.id).toBe(4);
+    expect(adjAfterSwitch.prevHuman?.id).toBe(1);
+
+    // 索引 4（id=5）后面紧跟 session_boundary（id=6），不得跨越 /clear 指向新纪元的 id=7
+    const adjBeforeBoundary = findAdjacentDialogTurns(turns, 4);
+    expect(adjBeforeBoundary.nextPersisted).toBeNull();
+    expect(adjBeforeBoundary.prevHuman?.id).toBe(4);
+
+    // 索引 7（id=8）在新纪元，prevHuman 仅命中 id=7，不会越过 session_boundary
+    const adjNewEpoch = findAdjacentDialogTurns(turns, 7);
+    expect(adjNewEpoch.prevHuman?.id).toBe(7);
+    expect(adjNewEpoch.nextPersisted).toBeNull();
+
+    // 若新纪元首条为 assistant（无前置 human），不得跨越 session_boundary 抓住旧纪元 human
+    const orphanAfterBoundary = [
+      { id: 1, role: "human" as const },
+      { id: 2, role: "assistant" as const, session_boundary: true },
+      { id: 3, role: "assistant" as const },
+    ];
+    expect(findAdjacentDialogTurns(orphanAfterBoundary, 2).prevHuman).toBeNull();
+  });
+
+  test("hasNativeSession=false 时即使快照尚未到达也不闪烁任何回退/编辑/分叉按钮", () => {
+    const preLoadHuman = resolveTimelineTurnActions({
+      role: "human",
+      turnId: 10,
+      hasEditHandler: true,
+      hasUndoHandler: false,
+      hasForkHandler: false,
+      hasNativeSession: false,
+      checkpointByTranscriptId: undefined,
+    });
+    expect(preLoadHuman.allowEdit).toBe(false);
+
+    const preLoadAssistant = resolveTimelineTurnActions({
+      role: "assistant",
+      turnId: 11,
+      prevHumanId: 10,
+      nextTurnId: null,
+      hasEditHandler: false,
+      hasUndoHandler: true,
+      hasForkHandler: true,
+      hasNativeSession: false,
+      checkpointByTranscriptId: undefined,
+    });
+    expect(preLoadAssistant.allowUndo).toBe(false);
+    expect(preLoadAssistant.allowFork).toBe(false);
+  });
+
+  test("复用单一真相源按锚点精确门控回退、编辑与分叉", () => {
+    const checkpoints = { "10": "cp-10", "12": "cp-12" };
+    // 中间轮（id=11），下一轮真实对话 id=12 有锚点 → 允许回退与分叉
+    const mid = resolveTimelineTurnActions({
+      role: "assistant",
+      turnId: 11,
+      prevHumanId: 10,
+      nextTurnId: 12,
+      hasEditHandler: false,
+      hasUndoHandler: true,
+      hasForkHandler: true,
+      hasNativeSession: true,
+      checkpointByTranscriptId: checkpoints,
+    });
+    expect(mid.allowUndo).toBe(true);
+    expect(mid.allowFork).toBe(true);
+
+    // 下一轮无锚点（id=99）且自身无锚点 → 回退被拦；最新轮分叉仍放行
+    const missingNext = resolveTimelineTurnActions({
+      role: "assistant",
+      turnId: 88,
+      prevHumanId: 87,
+      nextTurnId: 99,
+      hasEditHandler: false,
+      hasUndoHandler: true,
+      hasForkHandler: true,
+      hasNativeSession: true,
+      checkpointByTranscriptId: checkpoints,
+    });
+    expect(missingNext.allowUndo).toBe(false);
+    expect(missingNext.allowFork).toBe(false);
+  });
+});
+
+describe("createStickyForceTracker & isNativeImeKeyEvent", () => {
+  test("并发 force=false 不会冲掉挂起的 force=true 强制水合标记", () => {
+    const tracker = createStickyForceTracker();
+    // 1. /clear 发起 force=true（seq=1）
+    const req1 = tracker.begin(true);
+    expect(req1.effectiveForce).toBe(true);
+
+    // 2. 并发 flow-updated 发起 force=false（seq=2），必须继承挂起的 force=true
+    const req2 = tracker.begin(false);
+    expect(req2.effectiveForce).toBe(true);
+
+    // 3. 旧请求 req1 晚归但不是最新 seq，不消费标记
+    expect(tracker.consumeIfLatest(req1.seq)).toBeNull();
+
+    // 4. 最新请求 req2 成功落地，带着 force=true 消费并复位标记
+    expect(tracker.consumeIfLatest(req2.seq)).toBe(true);
+
+    // 5. 后续普通刷新恢复为 force=false
+    const req3 = tracker.begin(false);
+    expect(req3.effectiveForce).toBe(false);
+    expect(tracker.consumeIfLatest(req3.seq)).toBe(false);
+  });
+
+  test("isNativeImeKeyEvent 准确识别输入法组合态事件防止 Esc 误关浮层", () => {
+    expect(isNativeImeKeyEvent({ isComposing: true, key: "Escape", keyCode: 27 } as KeyboardEvent)).toBe(true);
+    expect(isNativeImeKeyEvent({ isComposing: false, key: "Process", keyCode: 229 } as KeyboardEvent)).toBe(true);
+    expect(isNativeImeKeyEvent({ isComposing: false, key: "Escape", keyCode: 229 } as KeyboardEvent)).toBe(true);
+    expect(isNativeImeKeyEvent({ isComposing: false, key: "Escape", keyCode: 27 } as KeyboardEvent)).toBe(false);
   });
 });

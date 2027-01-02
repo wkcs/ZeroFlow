@@ -1917,7 +1917,7 @@ export function FlowDetailView({
             onToggleAutoCompaction={v3Actions.handleToggleAutoCompaction} stagedRewind={sessionSnap.stagedRewind}
             stagedRewindBusy={v3Actions.stagedRewindBusy} onUnrevertStagedRewind={v3Actions.handleUnrevertStagedRewind}
             onCommitStagedRewind={v3Actions.handleCommitStagedRewind} canAskSideQuestion={v3Actions.availability.canAskSideQuestion}
-            sideQuestionOpen={v3Actions.sideQuestionOpen} onOpenSideQuestion={() => v3Actions.openSideQuestion()}
+            sideQuestionOpen={v3Actions.sideQuestionOpen} onToggleSideQuestion={v3Actions.toggleSideQuestion}
             composerAnchorRef={composerAnchorRef}
           />
         </>

@@ -1018,7 +1018,7 @@ export function PlainChatView({
               onCommitStagedRewind={v3Actions.handleCommitStagedRewind}
               canAskSideQuestion={v3Actions.availability.canAskSideQuestion}
               sideQuestionOpen={v3Actions.sideQuestionOpen}
-              onOpenSideQuestion={() => v3Actions.openSideQuestion()}
+              onToggleSideQuestion={v3Actions.toggleSideQuestion}
               composerAnchorRef={composerAnchorRef}
             />
           </div>
