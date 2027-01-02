@@ -325,6 +325,18 @@ export function isNonDialogDividerTurn(turn: DialogTurnLike): boolean {
   return Boolean(turn.session_boundary) || Boolean(turn.runtime_switch);
 }
 
+/** 返回时间线中最后一条 `/clear` 新会话分割线（`session_boundary`）的索引；不存在时返回 `-1`。 */
+export function findLatestSessionBoundaryIndex<T extends DialogTurnLike>(
+  turns: readonly T[]
+): number {
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    if (turns[i].session_boundary) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 /**
  * 定位指定时间线索引处同纪元的下一条持久化对话轮（`nextPersisted`）与最近前置用户轮（`prevHuman`）。
  *
@@ -365,6 +377,8 @@ export interface TimelineTurnActionGateParams {
   turnId: number;
   prevHumanId?: number | null;
   nextTurnId?: number | null;
+  /** 当前消息是否位于最新 `/clear` 分割线之后的当前纪元（默认 `true`；旧纪元强制禁用一切回退/编辑/分叉） */
+  isInCurrentEpoch?: boolean;
   hasEditHandler: boolean;
   hasUndoHandler: boolean;
   hasForkHandler: boolean;
@@ -389,6 +403,7 @@ export function resolveTimelineTurnActions(params: TimelineTurnActionGateParams)
     turnId,
     prevHumanId = null,
     nextTurnId = null,
+    isInCurrentEpoch = true,
     hasEditHandler,
     hasUndoHandler,
     hasForkHandler,
@@ -396,7 +411,7 @@ export function resolveTimelineTurnActions(params: TimelineTurnActionGateParams)
     checkpointByTranscriptId,
   } = params;
 
-  if (turnId <= 0 || hasNativeSession === false) {
+  if (turnId <= 0 || !isInCurrentEpoch || hasNativeSession === false) {
     return { allowEdit: false, allowUndo: false, allowFork: false };
   }
 

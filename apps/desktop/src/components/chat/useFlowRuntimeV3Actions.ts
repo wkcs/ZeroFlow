@@ -545,14 +545,13 @@ export function useFlowRuntimeV3Actions({
   }, []);
 
   const toggleSideQuestion = useCallback(() => {
-    setSideQuestionOpen((prev) => {
-      if (prev) {
-        setSideQuestionInitial(null);
-        return false;
-      }
-      return true;
-    });
-  }, []);
+    if (sideQuestionOpen) {
+      setSideQuestionOpen(false);
+      setSideQuestionInitial(null);
+      return;
+    }
+    setSideQuestionOpen(true);
+  }, [sideQuestionOpen]);
 
   const submitSideQuestion = useCallback(
     async (question: string, history: SideQuestionTurn[]): Promise<SideQuestionOutcome> =>

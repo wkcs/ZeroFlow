@@ -18,6 +18,7 @@ import { PLAIN_CHAT_WORKFLOW_ID } from "../src/utils/plainChat";
 import {
   createStickyForceTracker,
   findAdjacentDialogTurns,
+  findLatestSessionBoundaryIndex,
   formatCompactTokenCount,
   formatContextRingLevel,
   parseContextBreakdown,
@@ -615,6 +616,65 @@ describe("findAdjacentDialogTurns & resolveTimelineTurnActions", () => {
     });
     expect(missingNext.allowUndo).toBe(false);
     expect(missingNext.allowFork).toBe(false);
+  });
+
+  test("/clear 分割线之前的旧纪元消息即使新纪元已建立原生会话也不得暴露 Fork/Undo/Edit", () => {
+    const turns = [
+      { id: 1, role: "human" as const },
+      { id: 2, role: "assistant" as const },
+      { id: 3, role: "assistant" as const, session_boundary: true },
+      { id: 4, role: "human" as const },
+      { id: 5, role: "assistant" as const },
+    ];
+    const latestBoundaryIdx = findLatestSessionBoundaryIndex(turns);
+    expect(latestBoundaryIdx).toBe(2);
+
+    // 即使旧纪元在 map 中尚有历史锚点或新纪元 hasNativeSession=true，旧纪元 assistant(2) 仍禁止分叉/回退/编辑
+    const checkpoints = { "1": "cp-old-1", "2": "cp-old-2", "4": "cp-new-4", "5": "cp-new-5" };
+    const oldAssistantAdj = findAdjacentDialogTurns(turns, 1);
+    expect(oldAssistantAdj.nextPersisted).toBeNull();
+    const oldAssistantActions = resolveTimelineTurnActions({
+      role: "assistant",
+      turnId: 2,
+      prevHumanId: oldAssistantAdj.prevHuman?.id ?? null,
+      nextTurnId: oldAssistantAdj.nextPersisted?.id ?? null,
+      isInCurrentEpoch: 1 > latestBoundaryIdx,
+      hasEditHandler: true,
+      hasUndoHandler: true,
+      hasForkHandler: true,
+      hasNativeSession: true,
+      checkpointByTranscriptId: checkpoints,
+    });
+    expect(oldAssistantActions).toEqual({ allowEdit: false, allowUndo: false, allowFork: false });
+
+    const oldHumanActions = resolveTimelineTurnActions({
+      role: "human",
+      turnId: 1,
+      isInCurrentEpoch: 0 > latestBoundaryIdx,
+      hasEditHandler: true,
+      hasUndoHandler: false,
+      hasForkHandler: false,
+      hasNativeSession: true,
+      checkpointByTranscriptId: checkpoints,
+    });
+    expect(oldHumanActions).toEqual({ allowEdit: false, allowUndo: false, allowFork: false });
+
+    // 新纪元最新轮 assistant(5) 正常放行分叉与回退
+    const newAssistantAdj = findAdjacentDialogTurns(turns, 4);
+    const newAssistantActions = resolveTimelineTurnActions({
+      role: "assistant",
+      turnId: 5,
+      prevHumanId: newAssistantAdj.prevHuman?.id ?? null,
+      nextTurnId: newAssistantAdj.nextPersisted?.id ?? null,
+      isInCurrentEpoch: 4 > latestBoundaryIdx,
+      hasEditHandler: false,
+      hasUndoHandler: true,
+      hasForkHandler: true,
+      hasNativeSession: true,
+      checkpointByTranscriptId: checkpoints,
+    });
+    expect(newAssistantActions.allowFork).toBe(true);
+    expect(newAssistantActions.allowUndo).toBe(true);
   });
 });
 

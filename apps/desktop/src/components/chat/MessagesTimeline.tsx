@@ -58,6 +58,7 @@ import { ToolDetailView } from "./ToolDetailView";
 import { DispatchPromptCardBody, PromptTracePanel } from "./PromptTracePanel";
 import {
   findAdjacentDialogTurns,
+  findLatestSessionBoundaryIndex,
   resolveTimelineTurnActions,
 } from "./runtimeV3Capabilities";
 import {
@@ -1320,6 +1321,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const [highlightedId, setHighlightedId] = useState<number | null>(null);
 
   const turns = useMemo(() => buildTimelineTurns(items, liveTurn), [items, liveTurn]);
+  const latestSessionBoundaryIdx = useMemo(() => findLatestSessionBoundaryIndex(turns), [turns]);
   // 收集已在历史 work_entries 中渲染的 subagent_id，避免实时记录重复挂载
   const orphanSubagentGroups = useMemo(() => {
     if (!nativeSubagentRuns) return [];
@@ -1669,10 +1671,12 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                 />
               );
             }
+            const isInCurrentEpoch = idx > latestSessionBoundaryIdx;
             if (t.role === "human") {
               const { allowEdit } = resolveTimelineTurnActions({
                 role: "human",
                 turnId: t.id,
+                isInCurrentEpoch,
                 hasEditHandler: Boolean(onEditHumanTurn),
                 hasUndoHandler: false,
                 hasForkHandler: false,
@@ -1719,6 +1723,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
               turnId: t.id,
               prevHumanId: prevHuman?.id ?? null,
               nextTurnId: nextPersisted?.id ?? null,
+              isInCurrentEpoch,
               hasEditHandler: false,
               hasUndoHandler: Boolean(onUndoAssistantTurn),
               hasForkHandler: Boolean(onForkTurn),
