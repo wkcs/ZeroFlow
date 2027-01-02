@@ -6,6 +6,7 @@
  * - 状态变更会派发 `CustomEvent("zf:mock-event")`，驱动 `HostStore` 与桌面端预览 UI 实时响应；
  * - 预置 1 台已连接 SSH 主机（`ssh:prod-dev`，带可升级标记）与 1 台已连接配对主机（`pair:gpu-lab-01`）。
  */
+import { handleMockRemoteRuntimeV3Rpc } from "./mockRuntimeV3";
 import {
   HOST_ERROR_CODES,
   LOCAL_HOST_ID,
@@ -1829,8 +1830,16 @@ function handleRemoteRpc(
       fixture.remoteAccess.active_pairing_expires_at = null;
       return { ...fixture.remoteAccess };
     }
-    default:
+    default: {
+      const v3Res = handleMockRemoteRuntimeV3Rpc(
+        host.name,
+        fixture.runtimes[0]?.runtime_id ?? "codex",
+        method,
+        params
+      );
+      if (v3Res !== undefined) return v3Res;
       throw new Error(`预览模式暂未模拟远端 RPC 方法: \`${method}\` (${hostId})`);
+    }
   }
 }
 

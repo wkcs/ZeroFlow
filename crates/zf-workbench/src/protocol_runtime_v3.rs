@@ -1,8 +1,13 @@
 use super::*;
 
 use crate::service_runtime_v3::UpdateFlowRuntimeOptionsInput;
+use crate::service_runtime_v3_ops::{NativeFollowupAttachmentInput, SideQuestionTurnDto};
 
-/// 判断是否为多运行时 v3 控制面 RPC 方法（权限选项、实时审批、原生 Subagent 与双段式中断）。
+fn default_rewind_action_apply() -> String {
+    "apply".to_string()
+}
+
+/// 判断是否为多运行时 v3 控制面 RPC 方法（权限选项、实时审批、原生 Subagent、双段式中断与 Phase 3A 原生会话操作）。
 pub(super) fn is_runtime_v3_rpc(method: &str) -> bool {
     matches!(
         method,
@@ -13,6 +18,14 @@ pub(super) fn is_runtime_v3_rpc(method: &str) -> bool {
             | "get_subagent_transcript"
             | "stop_subagent"
             | "interrupt_orchestrator"
+            | "get_flow_runtime_v3_state"
+            | "compact_orchestrator_session"
+            | "set_orchestrator_auto_compaction"
+            | "rewind_orchestrator_turn_v3"
+            | "ask_side_question"
+            | "enqueue_native_followup"
+            | "configure_native_queue"
+            | "get_session_turn_diffs"
     )
 }
 
@@ -119,6 +132,121 @@ pub(super) async fn dispatch_runtime_v3_rpc(
                     .await?,
             )
         }
+        "get_flow_runtime_v3_state" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_get_flow_runtime_v3_state(&p.flow_id).await?)
+        }
+        "compact_orchestrator_session" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+                #[serde(default)]
+                instructions: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            backend
+                .svc_compact_orchestrator_session(&p.flow_id, p.instructions)
+                .await?;
+            Ok(serde_json::Value::Null)
+        }
+        "set_orchestrator_auto_compaction" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+                enabled: bool,
+            }
+            let p: P = parse_params(params)?;
+            backend
+                .svc_set_orchestrator_auto_compaction(&p.flow_id, p.enabled)
+                .await?;
+            Ok(serde_json::Value::Null)
+        }
+        "rewind_orchestrator_turn_v3" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+                #[serde(default, alias = "transcript_item_id")]
+                target_transcript_id: i64,
+                #[serde(default)]
+                revert_files: bool,
+                #[serde(default = "default_rewind_action_apply")]
+                action: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_rewind_orchestrator_turn_v3(
+                        &p.flow_id,
+                        p.target_transcript_id,
+                        p.revert_files,
+                        &p.action,
+                    )
+                    .await?,
+            )
+        }
+        "ask_side_question" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+                question: String,
+                #[serde(default)]
+                history: Vec<SideQuestionTurnDto>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_ask_side_question(&p.flow_id, &p.question, p.history)
+                    .await?,
+            )
+        }
+        "enqueue_native_followup" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+                message: String,
+                #[serde(default)]
+                attachments: Vec<NativeFollowupAttachmentInput>,
+            }
+            let p: P = parse_params(params)?;
+            backend
+                .svc_enqueue_native_followup(&p.flow_id, &p.message, p.attachments)
+                .await?;
+            Ok(serde_json::Value::Null)
+        }
+        "configure_native_queue" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+                #[serde(default)]
+                steering_mode: Option<String>,
+                #[serde(default)]
+                followup_mode: Option<String>,
+                #[serde(default)]
+                clear: bool,
+            }
+            let p: P = parse_params(params)?;
+            backend
+                .svc_configure_native_queue(
+                    &p.flow_id,
+                    p.steering_mode.as_deref(),
+                    p.followup_mode.as_deref(),
+                    p.clear,
+                )
+                .await?;
+            Ok(serde_json::Value::Null)
+        }
+        "get_session_turn_diffs" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_get_session_turn_diffs(&p.flow_id).await?)
+        }
         _ => Err(format!("未知多运行时 v3 RPC 方法: {method}")),
     }
 }
@@ -164,11 +292,20 @@ mod tests {
     fn recognizes_all_runtime_v3_rpc_methods() {
         for method in [
             "update_flow_runtime_options",
+            "list_model_option_preferences",
             "respond_runtime_permission",
             "list_subagent_runs",
             "get_subagent_transcript",
             "stop_subagent",
             "interrupt_orchestrator",
+            "get_flow_runtime_v3_state",
+            "compact_orchestrator_session",
+            "set_orchestrator_auto_compaction",
+            "rewind_orchestrator_turn_v3",
+            "ask_side_question",
+            "enqueue_native_followup",
+            "configure_native_queue",
+            "get_session_turn_diffs",
         ] {
             assert!(
                 is_runtime_v3_rpc(method),
@@ -1293,6 +1430,368 @@ mod tests {
         }
         assert!(saw_opts_event, "OptionsUpdated 应广播 zeroflow://runtime-options-updated");
 
+        backend.shutdown_shared().await;
+    }
+
+    #[test]
+    fn runtime_capability_dto_serializes_all_7_phase3a_fields_and_loopback_http() {
+        let cap = RuntimeCapability {
+            transport: TransportMode::LoopbackHttp,
+            supports_resume: true,
+            supports_fork: true,
+            supports_followup: true,
+            steering: SteeringMode::InjectLive,
+            supports_mcp: true,
+            supports_tool_policy: true,
+            supports_reasoning_effort: true,
+            supports_compact: true,
+            supports_compact_instructions: true,
+            supports_context_usage: true,
+            supports_orthogonal_plan: false,
+            supports_native_subagents: true,
+            supports_stop_subagent: true,
+            supports_live_option_update: true,
+            supports_live_permission_callback: true,
+            supports_user_input_callback: true,
+            skill_delivery: SkillDeliveryMode::NativeRoots,
+            instructions_each_start: false,
+            hooks: HookCapabilities {
+                pre_tool_use: true,
+                post_tool_use: true,
+                session_start: true,
+                pre_compact: true,
+            },
+            rewind: RewindSupport::HistoryAndFiles,
+            supports_staged_rewind: true,
+            side_question: SideQuestionMode::Native,
+            supports_turn_diff: true,
+            supports_auto_compaction_toggle: true,
+            supports_native_followup_queue: true,
+            supports_queue_mode: true,
+        };
+        let dto = crate::service::RuntimeCapabilityDto::from(cap);
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["transport"], "loopback-http");
+        assert_eq!(json["rewind"], "history-and-files");
+        assert_eq!(json["supports_staged_rewind"], true);
+        assert_eq!(json["side_question"], "native");
+        assert_eq!(json["supports_turn_diff"], true);
+        assert_eq!(json["supports_auto_compaction_toggle"], true);
+        assert_eq!(json["supports_native_followup_queue"], true);
+        assert_eq!(json["supports_queue_mode"], true);
+
+        // 校验 kebab-case alias 兼容反序列化（如缓存原始 WIT JSON）
+        let from_kebab: crate::service::RuntimeCapabilityDto = serde_json::from_value(
+            serde_json::json!({
+                "transport": "acp",
+                "skill_delivery": "native-roots",
+                "rewind": "history-only",
+                "supports-staged-rewind": false,
+                "side-question": "ephemeral-fork",
+                "supports-turn-diff": true,
+                "supports-auto-compaction-toggle": true,
+                "supports-native-followup-queue": true,
+                "supports-queue-mode": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(from_kebab.rewind, "history-only");
+        assert_eq!(from_kebab.side_question, "ephemeral-fork");
+        assert!(from_kebab.supports_turn_diff);
+        assert!(from_kebab.supports_auto_compaction_toggle);
+        assert!(from_kebab.supports_native_followup_queue);
+        assert!(from_kebab.supports_queue_mode);
+    }
+
+    #[tokio::test]
+    async fn phase3a_8_native_rpcs_dispatch_validate_and_work_over_remote_wire() {
+        let (_dir, backend, _ws_id, flow_id) = boot_test_backend().await;
+
+        // 预置一条 turn_diff 记录与一条 transcript 检查点，验证只读快照与 diff 解析
+        let human_rec = backend
+            .store
+            .append_transcript_item(&NewTranscriptItem {
+                flow_id: &flow_id,
+                channel: "orchestrator",
+                node_key: Some("_orchestrator"),
+                attempt: 1,
+                role: "human",
+                runtime_id: Some("claude-code"),
+                model_id: Some("claude-sonnet-4-6"),
+                content: "检查原生状态 RPC",
+                metadata: serde_json::json!({
+                    "native_checkpoint": {
+                        "runtime_id": "claude-code",
+                        "checkpoint_id": "cp-rpc-1",
+                        "turn_id": "turn-rpc-1",
+                        "user_message_id": "msg-u-1",
+                        "includes_files": true
+                    }
+                }),
+            })
+            .unwrap();
+        let mut handles = std::collections::BTreeMap::new();
+        handles.insert(
+            "claude-code".to_string(),
+            zf_store::RuntimeHandleEntry {
+                vendor_session_id: "sess-claude-rpc".into(),
+                synced_transcript_id: human_rec.id,
+                model_id: Some("claude-sonnet-4-6".into()),
+                bound_at: chrono::Utc::now().to_rfc3339(),
+                context_usage: Some(zf_store::StoredContextUsage {
+                    used_tokens: 42_000,
+                    context_window: 200_000,
+                    auto_compact_window: Some(165_000),
+                    cache_read_tokens: 18_000,
+                    cache_write_tokens: 3_200,
+                    breakdown_json: Some(r#"{"system":8000,"messages":34000}"#.into()),
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                }),
+                auto_compaction_enabled: Some(true),
+                queue_steering_mode: Some("one-at-a-time".into()),
+                queue_followup_mode: Some("all".into()),
+                staged_rewind: Some(zf_store::StagedRewindState {
+                    target_transcript_id: human_rec.id,
+                    checkpoint_id: "cp-rpc-1".into(),
+                    revert_files: true,
+                    staged_at: chrono::Utc::now().to_rfc3339(),
+                }),
+                ..Default::default()
+            },
+        );
+        backend
+            .store
+            .upsert_session_runtime_binding(&zf_store::SessionRuntimeBindingRecord {
+                flow_id: flow_id.clone(),
+                scope_key: "_orchestrator".into(),
+                active_runtime_id: Some("claude-code".into()),
+                active_model_id: Some("claude-sonnet-4-6".into()),
+                context_epoch: 1,
+                handles,
+                pending_handoff: None,
+                updated_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        backend
+            .store
+            .upsert_turn_diff(&zf_store::TurnDiffRecord {
+                flow_id: flow_id.clone(),
+                scope_key: "_orchestrator".into(),
+                turn_id: "turn-rpc-1".into(),
+                runtime_id: "codex".into(),
+                unified_diff: Some("diff --git a/src/lib.rs b/src/lib.rs\n+pub fn ok() {}".into()),
+                files_json: serde_json::json!([{
+                    "path": "src/lib.rs",
+                    "old_path": null,
+                    "status": "modified",
+                    "unified_diff": "+pub fn ok() {}",
+                    "additions": 1,
+                    "deletions": 0
+                }])
+                .to_string(),
+                is_cumulative: false,
+                updated_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+
+        // 1. get_flow_runtime_v3_state 应完整返回上下文占用、队列策略、暂存态与检查点映射
+        let state_val = dispatch_rpc(
+            &backend,
+            "get_flow_runtime_v3_state",
+            serde_json::json!({ "flow_id": flow_id }),
+        )
+        .await
+        .expect("get_flow_runtime_v3_state 应成功");
+        assert_eq!(state_val["flow_id"], flow_id);
+        assert_eq!(state_val["active_runtime_id"], "claude-code");
+        assert_eq!(state_val["has_native_session"], true);
+        assert_eq!(state_val["context_usage"]["used_tokens"], 42_000);
+        assert_eq!(state_val["context_usage"]["auto_compact_window"], 165_000);
+        assert_eq!(state_val["auto_compaction_enabled"], true);
+        assert_eq!(state_val["queue_modes"]["steering_mode"], "one-at-a-time");
+        assert_eq!(state_val["queue_modes"]["followup_mode"], "all");
+        assert_eq!(state_val["staged_rewind"]["checkpoint_id"], "cp-rpc-1");
+        assert_eq!(
+            state_val["checkpoint_ids_by_transcript"][human_rec.id.to_string()],
+            "cp-rpc-1"
+        );
+
+        // 2. get_session_turn_diffs 应返回带解析后 files 数组的 TurnDiffRecordDto
+        let diffs_val = dispatch_rpc(
+            &backend,
+            "get_session_turn_diffs",
+            serde_json::json!({ "flow_id": flow_id }),
+        )
+        .await
+        .expect("get_session_turn_diffs 应成功");
+        let diffs = diffs_val.as_array().unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0]["turn_id"], "turn-rpc-1");
+        assert_eq!(diffs[0]["files"][0]["path"], "src/lib.rs");
+        assert_eq!(diffs[0]["files"][0]["additions"], 1);
+
+        // 3. 边界参数强校验：非法 rewind action、非法 queue mode、空支线问题、空跟进消息必须全部被拒绝（绝非“未知方法”）
+        let bad_action = dispatch_rpc(
+            &backend,
+            "rewind_orchestrator_turn_v3",
+            serde_json::json!({
+                "flow_id": flow_id,
+                "target_transcript_id": human_rec.id,
+                "revert_files": false,
+                "action": "invalid_action"
+            }),
+        )
+        .await
+        .expect_err("非法 rewind action 应报错");
+        assert!(bad_action.contains("非法"), "unexpected err: {bad_action}");
+
+        let bad_queue_mode = dispatch_rpc(
+            &backend,
+            "configure_native_queue",
+            serde_json::json!({
+                "flow_id": flow_id,
+                "steering_mode": "burst_invalid",
+                "followup_mode": null,
+                "clear": false
+            }),
+        )
+        .await
+        .expect_err("非法 queue mode 应报错");
+        assert!(
+            bad_queue_mode.contains("非法"),
+            "unexpected err: {bad_queue_mode}"
+        );
+
+        let empty_q = dispatch_rpc(
+            &backend,
+            "ask_side_question",
+            serde_json::json!({
+                "flow_id": flow_id,
+                "question": "   ",
+                "history": [{ "role": "user", "content": "前情" }]
+            }),
+        )
+        .await
+        .expect_err("空支线问题应报错");
+        assert!(empty_q.contains("不能为空"), "unexpected err: {empty_q}");
+
+        let empty_followup = dispatch_rpc(
+            &backend,
+            "enqueue_native_followup",
+            serde_json::json!({
+                "flow_id": flow_id,
+                "message": "  ",
+                "attachments": []
+            }),
+        )
+        .await
+        .expect_err("空跟进消息与空附件应报错");
+        assert!(
+            empty_followup.contains("不能同时为空"),
+            "unexpected err: {empty_followup}"
+        );
+
+        // 4. compact_orchestrator_session 与 set_orchestrator_auto_compaction 路由已注册（空 flow_id 触发边界校验而非未知 RPC）
+        let compact_err = dispatch_rpc(
+            &backend,
+            "compact_orchestrator_session",
+            serde_json::json!({ "flow_id": "  ", "instructions": "聚焦架构" }),
+        )
+        .await
+        .expect_err("空 flow_id 应被边界拒绝");
+        assert!(
+            compact_err.contains("flow_id 不能为空"),
+            "unexpected err: {compact_err}"
+        );
+
+        let auto_compact_err = dispatch_rpc(
+            &backend,
+            "set_orchestrator_auto_compaction",
+            serde_json::json!({ "flow_id": "  ", "enabled": true }),
+        )
+        .await
+        .expect_err("空 flow_id 应被边界拒绝");
+        assert!(
+            auto_compact_err.contains("flow_id 不能为空"),
+            "unexpected err: {auto_compact_err}"
+        );
+
+        // 5. 远端 SSH/WSL stdio 线协议验证 get_flow_runtime_v3_state 与 get_session_turn_diffs 全链路透传
+        let backend = Arc::new(backend);
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+
+        let srv_backend = Arc::clone(&backend);
+        let srv_task = tokio::spawn(async move {
+            serve_io(srv_backend, server_read, server_write)
+                .await
+                .unwrap();
+        });
+
+        let mut reader = BufReader::new(client_read);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            decode_wire_frame(&line).unwrap().unwrap(),
+            WireMessage::Ready { .. }
+        ));
+
+        let req_state = encode_wire_frame(&WireMessage::Request {
+            id: 201,
+            method: "get_flow_runtime_v3_state".into(),
+            params: serde_json::json!({ "flow_id": flow_id }),
+        })
+        .unwrap();
+        client_write.write_all(&req_state).await.unwrap();
+        client_write.flush().await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        match decode_wire_frame(&line).unwrap().unwrap() {
+            WireMessage::Response {
+                id: 201,
+                ok: true,
+                result: Some(val),
+                ..
+            } => {
+                assert_eq!(val["active_runtime_id"], "claude-code");
+                assert_eq!(val["context_usage"]["used_tokens"], 42_000);
+            }
+            other => panic!("预期远端 get_flow_runtime_v3_state 成功，实际: {other:?}"),
+        }
+
+        let req_diffs = encode_wire_frame(&WireMessage::Request {
+            id: 202,
+            method: "get_session_turn_diffs".into(),
+            params: serde_json::json!({ "flow_id": flow_id }),
+        })
+        .unwrap();
+        client_write.write_all(&req_diffs).await.unwrap();
+        client_write.flush().await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        match decode_wire_frame(&line).unwrap().unwrap() {
+            WireMessage::Response {
+                id: 202,
+                ok: true,
+                result: Some(val),
+                ..
+            } => {
+                assert_eq!(val.as_array().unwrap().len(), 1);
+                assert_eq!(val[0]["files"][0]["path"], "src/lib.rs");
+            }
+            other => panic!("预期远端 get_session_turn_diffs 成功，实际: {other:?}"),
+        }
+
+        let shutdown_frame = encode_wire_frame(&WireMessage::Request {
+            id: 203,
+            method: "shutdown".into(),
+            params: serde_json::json!({}),
+        })
+        .unwrap();
+        client_write.write_all(&shutdown_frame).await.unwrap();
+        client_write.flush().await.unwrap();
+        srv_task.await.unwrap();
         backend.shutdown_shared().await;
     }
 }

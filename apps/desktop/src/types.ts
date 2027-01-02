@@ -4,8 +4,8 @@ import type {
   ModelDescriptor,
   PermissionModeDescriptor,
   SlashCommandDescriptor,
-  SteeringMode,
 } from "./runtimeV3Types";
+import type { RuntimeCapability } from "./types/runtimeV3";
 
 export interface WorkspaceRecord {
   id: string;
@@ -408,38 +408,6 @@ export interface RuntimeCommandsResult {
   supports_compact: boolean;
   commands: SlashCommandDescriptor[];
   scanned_at: string;
-}
-
-/** 运行时原生 Hook 能力位（与后端 HookCapabilitiesDto 严格对齐） */
-export interface HookCapabilities {
-  pre_tool_use: boolean;
-  post_tool_use: boolean;
-  session_start: boolean;
-  pre_compact: boolean;
-}
-
-/** 运行时精细能力声明（与后端 RuntimeCapabilityDto 严格对齐） */
-export interface RuntimeCapability {
-  transport: "native-stream" | "app-server" | "acp" | "one-shot-cli";
-  supports_resume: boolean;
-  supports_fork?: boolean;
-  supports_followup: boolean;
-  steering?: SteeringMode;
-  supports_mcp: boolean;
-  supports_tool_policy: boolean;
-  supports_reasoning_effort: boolean;
-  supports_compact: boolean;
-  supports_compact_instructions?: boolean;
-  supports_context_usage?: boolean;
-  supports_orthogonal_plan?: boolean;
-  supports_native_subagents?: boolean;
-  supports_stop_subagent?: boolean;
-  supports_live_option_update?: boolean;
-  supports_live_permission_callback?: boolean;
-  supports_user_input_callback?: boolean;
-  skill_delivery: "native-roots" | "prompt-index-only";
-  instructions_each_start: boolean;
-  hooks: HookCapabilities;
 }
 
 export interface RuntimeInfo {
@@ -2637,3 +2605,4 @@ export interface DaemonServiceInstallDto {
 export * from "./remoteTypes";
 export * from "./usageTypes";
 export * from "./runtimeV3Types";
+export * from "./types/runtimeV3";

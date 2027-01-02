@@ -861,7 +861,7 @@ impl WorkbenchBackend {
             .map_err(|e| e.to_string())?;
         Ok(recs.into_iter().map(Into::into).collect())
     }
-    fn resolve_flow_workspace_id(
+    pub(crate) fn resolve_flow_workspace_id(
         &self,
         flow_id: &str,
         workspace_id: Option<&str>,

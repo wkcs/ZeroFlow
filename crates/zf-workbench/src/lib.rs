@@ -11,6 +11,7 @@ pub mod remote_listener;
 pub mod server;
 pub mod service;
 pub mod service_runtime_v3;
+pub mod service_runtime_v3_ops;
 pub mod state;
 pub mod terminal;
 pub mod worktree;
@@ -39,6 +40,12 @@ pub use service_runtime_v3::{
     FlowRuntimeOptionsResultDto, ModelOptionPreferenceDto, OptionChoiceDto, OptionConflictDto,
     OptionDescriptorDto, OptionValueDto, PermissionModeDto, RuntimePermissionResolveDto,
     SubagentRunDto, UpdateFlowRuntimeOptionsInput,
+};
+pub use service_runtime_v3_ops::{
+    FileDiffEntryDto, NativeFollowupAttachmentInput, SideQuestionTurnDto, TurnDiffRecordDto,
+};
+pub use zf_orchestrator::{
+    FlowRuntimeV3State, QueueModesSnapshot, RewindOrchestratorOutcome, SideQuestionOutcome,
 };
 pub use state::{NotifyEventDto, WorkbenchBackend, WorkbenchEvent};
 pub use terminal::{PtyOpenResultDto, PtyOutputEventDto};

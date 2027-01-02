@@ -34,8 +34,8 @@ pub use zf_orchestrator::ChatAttachmentInput;
 use zf_orchestrator::preview_merged_agent_config as compute_merged_agent_config;
 use zf_store::{
     AgentProfileRecord, AgentSessionRecord, ApprovalRecord, ArtifactVersionRecord, EdgeRecord,
-    FlowRecord, NewTranscriptItem, NodeRecord, RuntimeConfigRecord, SharedMcpRecord,
-    SharedSkillRecord, TranscriptItemRecord, WorkspaceRecord,
+    FlowRecord, NodeRecord, RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord,
+    TranscriptItemRecord, WorkspaceRecord,
 };
 use zf_vault::proc::hidden_command;
 use zf_vault::{ArtifactVault, WorkspaceToml};
@@ -4416,137 +4416,16 @@ impl WorkbenchBackend {
         Ok(rec)
     }
 
-    /// 从指定编排消息轮次创建独立分支会话：复制截至该消息的编排对话记录与关联附件文件，返回新工作流。
+    /// 从指定编排消息轮次创建独立原生分支会话（薄委托至编排层 `fork_orchestrator_turn_v3`，
+    /// 同时兼容 Workflow 与 PlainChat，并为新分支写入原生 `vendor_session_id` 绑定）。
     pub async fn svc_fork_orchestrator_turn(
         &self,
         workspace_id: &str,
         flow_id: &str,
         transcript_item_id: i64,
     ) -> Result<FlowRecord, String> {
-        let (engine, _) = self
-            .get_workspace_services(workspace_id)
+        self.svc_fork_orchestrator_turn_with_title(workspace_id, flow_id, transcript_item_id, None)
             .await
-            .map_err(|e| e.to_string())?;
-        let store = engine.store();
-        let source_flow = store.get_flow(flow_id).map_err(|e| e.to_string())?;
-        let target = store
-            .get_transcript_item(transcript_item_id)
-            .map_err(|e| e.to_string())?;
-        if target.flow_id != flow_id || target.channel != "orchestrator" {
-            return Err(format!(
-                "目标对话记录 `{transcript_item_id}` 不属于工作流 `{flow_id}` 的编排会话"
-            ));
-        }
-
-        let source_items: Vec<TranscriptItemRecord> = store
-            .list_transcript_items(flow_id, Some("orchestrator"), None)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter(|t| t.id <= transcript_item_id)
-            .collect();
-
-        let mut forked_inputs: serde_json::Value =
-            serde_json::from_str(&source_flow.inputs_json).unwrap_or_else(|_| serde_json::json!({}));
-        if !forked_inputs.is_object() {
-            forked_inputs = serde_json::json!({});
-        }
-        if let Some(obj) = forked_inputs.as_object_mut() {
-            obj.insert("forked_from_flow_id".into(), serde_json::json!(flow_id));
-            obj.insert(
-                "forked_from_turn_id".into(),
-                serde_json::json!(transcript_item_id),
-            );
-            let mut labeled = false;
-            for key in ["user_request", "requirement", "bug_report"] {
-                if let Some(existing) = obj.get(key).and_then(|v| v.as_str()).map(str::trim) {
-                    if !existing.is_empty() {
-                        let next_title = if existing.ends_with("(分支)") {
-                            existing.to_string()
-                        } else {
-                            format!("{existing} (分支)")
-                        };
-                        obj.insert(key.into(), serde_json::json!(next_title));
-                        labeled = true;
-                        break;
-                    }
-                }
-            }
-            if !labeled {
-                obj.insert(
-                    "user_request".into(),
-                    serde_json::json!(format!("{} (分支)", source_flow.workflow_name)),
-                );
-            }
-        }
-
-        let new_flow_id = format!(
-            "{}-br-{}",
-            Utc::now().format("%Y%m%d"),
-            &uuid::Uuid::new_v4().simple().to_string()[..4]
-        );
-        let created = engine
-            .create_flow(&new_flow_id, &source_flow.workflow_yaml, forked_inputs)
-            .map_err(|e| e.to_string())?;
-        if let Ok((_, pkg_dir)) = self.market.ensure_installed_persistent(
-            &created.workflow_id,
-            Some(&created.workflow_version),
-            &self.workflows_dir(),
-        ) {
-            let _ = engine.attach_flow_package(&created.flow_id, &pkg_dir);
-        }
-        if !source_items.is_empty() {
-            let _ = engine.begin_flow(&created.flow_id);
-        }
-
-        let vault = engine.vault();
-        for item in &source_items {
-            let meta_val: serde_json::Value = serde_json::from_str(&item.metadata_json)
-                .unwrap_or_else(|_| serde_json::json!({}));
-            if let Some(atts) = meta_val.get("attachments").and_then(|v| v.as_array()) {
-                for att in atts {
-                    if let Some(rel) = att.get("relative_path").and_then(|v| v.as_str()) {
-                        let norm_rel = rel.trim().replace('\\', "/");
-                        if norm_rel.starts_with("attachments/")
-                            && !norm_rel.contains("..")
-                            && !norm_rel.starts_with('/')
-                        {
-                            let src_truth = vault.truth_flow_dir(flow_id).join(&norm_rel);
-                            let src_mirror = vault.flow_dir(flow_id).join(&norm_rel);
-                            let bytes = if src_truth.is_file() {
-                                fs::read(&src_truth).ok()
-                            } else if src_mirror.is_file() {
-                                fs::read(&src_mirror).ok()
-                            } else {
-                                None
-                            };
-                            if let Some(b) = bytes {
-                                let _ = vault.write_managed_file(&created.flow_id, &norm_rel, &b);
-                            }
-                        }
-                    }
-                }
-            }
-            store
-                .append_transcript_item(&NewTranscriptItem {
-                    flow_id: &created.flow_id,
-                    channel: &item.channel,
-                    node_key: item.node_key.as_deref(),
-                    attempt: item.attempt,
-                    role: &item.role,
-                    runtime_id: item.runtime_id.as_deref(),
-                    model_id: item.model_id.as_deref(),
-                    content: &item.content,
-                    metadata: meta_val,
-                })
-                .map_err(|e| e.to_string())?;
-        }
-
-        let _ = vault.refresh_flow_docs(&created.flow_id);
-        let refreshed = store
-            .get_flow(&created.flow_id)
-            .map_err(|e| e.to_string())?;
-        self.emit_event("zeroflow://flow-updated", created.flow_id.clone());
-        Ok(refreshed)
     }
 
     pub async fn svc_send_orchestrator_followup(

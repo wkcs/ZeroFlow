@@ -2203,10 +2203,10 @@ pub async fn fork_orchestrator_turn(
     workspace_id: String,
     flow_id: String,
     transcript_item_id: i64,
+    new_title: Option<String>,
 ) -> Result<FlowRecord, String> {
-    hub
-        .local
-        .svc_fork_orchestrator_turn(&workspace_id, &flow_id, transcript_item_id)
+    hub.local
+        .svc_fork_orchestrator_turn_with_title(&workspace_id, &flow_id, transcript_item_id, new_title)
         .await
 }
 
