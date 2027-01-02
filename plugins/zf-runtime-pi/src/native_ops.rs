@@ -159,27 +159,25 @@ pub(crate) fn parse_session_stats_usage(
         .filter(|&w| w > 0)
         .or_else(|| (known_context_window > 0).then_some(known_context_window))?;
 
-    let cache_read_tokens = data
+    let cache_read_opt = data
         .pointer("/tokens/cacheRead")
         .or_else(|| data.pointer("/tokens/cache_read"))
         .or_else(|| data.get("cacheReadTokens"))
         .or_else(|| data.get("cache_read_tokens"))
         .or_else(|| data.get("cacheRead"))
         .or_else(|| data.pointer("/context/cacheReadTokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .and_then(Value::as_u64);
 
-    let cache_write_tokens = data
+    let cache_write_opt = data
         .pointer("/tokens/cacheWrite")
         .or_else(|| data.pointer("/tokens/cache_write"))
         .or_else(|| data.get("cacheWriteTokens"))
         .or_else(|| data.get("cache_write_tokens"))
         .or_else(|| data.get("cacheWrite"))
         .or_else(|| data.pointer("/context/cacheWriteTokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .and_then(Value::as_u64);
 
-    let used_tokens = data
+    let direct_used_opt = data
         .get("contextTokens")
         .or_else(|| data.get("context_tokens"))
         .or_else(|| data.pointer("/context/tokens"))
@@ -190,25 +188,39 @@ pub(crate) fn parse_session_stats_usage(
         .or_else(|| data.get("totalTokens"))
         .or_else(|| data.get("total_tokens"))
         .or_else(|| data.pointer("/tokens/total"))
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| {
-            let input = data
+        .and_then(Value::as_u64);
+
+    let used_tokens = match direct_used_opt {
+        Some(v) => v,
+        None => {
+            let input_opt = data
                 .pointer("/tokens/input")
                 .or_else(|| data.get("inputTokens"))
                 .or_else(|| data.get("input_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let output = data
+                .and_then(Value::as_u64);
+            let output_opt = data
                 .pointer("/tokens/output")
                 .or_else(|| data.get("outputTokens"))
                 .or_else(|| data.get("output_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            input
-                .saturating_add(output)
-                .saturating_add(cache_read_tokens)
-                .saturating_add(cache_write_tokens)
-        });
+                .and_then(Value::as_u64);
+            // 仅当响应至少命中一个显式 token 字段（允许显式为 0）时才产出快照；
+            // 空载荷或仅含窗口上限时必须返回 None，避免把界面上下文误归零
+            if input_opt.is_none()
+                && output_opt.is_none()
+                && cache_read_opt.is_none()
+                && cache_write_opt.is_none()
+            {
+                return None;
+            }
+            input_opt
+                .unwrap_or(0)
+                .saturating_add(output_opt.unwrap_or(0))
+                .saturating_add(cache_read_opt.unwrap_or(0))
+                .saturating_add(cache_write_opt.unwrap_or(0))
+        }
+    };
+    let cache_read_tokens = cache_read_opt.unwrap_or(0);
+    let cache_write_tokens = cache_write_opt.unwrap_or(0);
 
     let auto_compact_window = data
         .get("autoCompactWindow")
@@ -248,7 +260,6 @@ fn extract_pi_entry_id(payload: &Value) -> Option<String> {
         "/lastEntryId",
         "/message/entryId",
         "/message/entry_id",
-        "/message/id",
     ] {
         if let Some(s) = payload
             .pointer(ptr)

@@ -181,6 +181,39 @@ fn pi_capabilities_match_v3_2_contract() {
     assert!(caps.supports_compact_instructions);
 }
 
+#[test]
+fn pi_parse_session_stats_usage_rejects_empty_payload_and_allows_explicit_zero() {
+    use serde_json::json;
+
+    // 空载荷或仅含窗口上限、不含任何显式 token 字段时必须返回 None，严禁捏造 used_tokens=0
+    assert!(
+        crate::native_ops::parse_session_stats_usage(&json!({}), 200_000).is_none(),
+        "空 stats 载荷不得捏造 used_tokens=0"
+    );
+    assert!(
+        crate::native_ops::parse_session_stats_usage(&json!({ "contextWindow": 200_000 }), 200_000)
+            .is_none(),
+        "仅含 contextWindow 不含 token 字段时不得捏造 used_tokens=0"
+    );
+
+    // 显式返回 0 时必须合法产出快照
+    let explicit_zero = crate::native_ops::parse_session_stats_usage(
+        &json!({ "contextTokens": 0, "contextWindow": 200_000 }),
+        0,
+    )
+    .expect("显式 contextTokens=0 必须产出快照");
+    assert_eq!(explicit_zero.used_tokens, 0);
+    assert_eq!(explicit_zero.context_window, 200_000);
+
+    let explicit_io_zero = crate::native_ops::parse_session_stats_usage(
+        &json!({ "tokens": { "input": 0, "output": 0 } }),
+        128_000,
+    )
+    .expect("显式 tokens.input/output=0 必须产出快照");
+    assert_eq!(explicit_io_zero.used_tokens, 0);
+    assert_eq!(explicit_io_zero.context_window, 128_000);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn pi_refreshes_context_usage_via_get_session_stats_after_turn_end() {
@@ -711,7 +744,8 @@ while IFS= read -r line; do
       ;;
     *'"type":"prompt"'*)
       printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
-      printf '{"type":"turn_end","message":{"usage":{"input":10,"output":5}}}\n'
+      # 故意在 message.id 中放入供应商消息 ID，但无 entryId；必须忽略 message.id 并回退到 get_entries
+      printf '{"type":"turn_end","message":{"id":"msg_provider_raw_999","usage":{"input":10,"output":5}}}\n'
       printf '{"type":"agent_end","willRetry":false}\n'
       ;;
   esac
@@ -935,4 +969,176 @@ fn log_text_contains_line_with(log_text: &str, needles: &[&str]) -> bool {
     log_text
         .lines()
         .any(|line| needles.iter().all(|needle| line.contains(needle)))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_late_orphan_or_cancelled_response_never_rebinds_parent_session() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let stage = tmp.path().join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let mock_bin = tmp.path().join("mock-pi-late-rebind");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"sessionFile":"/tmp/pi-parent-origin.jsonl","model":{"contextWindow":200000}}}\n' "$id"
+      ;;
+    *'"type":"get_commands"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"commands":[]}}\n' "$id"
+      ;;
+    *'"type":"navigate_tree"'*)
+      # 1. 先吐一条超时迟到且无 command 字段的伪孤儿 fork 响应（未知 id）
+      printf '{"type":"response","id":"pi-req-expired-999","success":true,"data":{"sessionFile":"/tmp/pi-late-orphan-fork.jsonl"}}\n'
+      # 2. 再吐一条带 cancelled=true 的响应（即便携带 sessionFile 也不得重绑父会话）
+      printf '{"type":"response","id":"%s","success":true,"data":{"cancelled":true,"sessionFile":"/tmp/pi-cancelled-nav.jsonl"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let spec = base_open_spec(tmp.path(), &stage, &mock_bin);
+    let session = AgentSession::local(PiWarmSession::open(spec, mock_bin).await.unwrap());
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+    let first_bound = match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+    {
+        Some(Ok(AgentEvent::SessionBound(sid))) => sid,
+        other => panic!("首个事件应为初始 SessionBound，实际: {other:?}"),
+    };
+    assert_eq!(first_bound, "/tmp/pi-parent-origin.jsonl");
+
+    // navigate_tree 返回 cancelled=true -> 必须返回 Err，且期间吐出的孤儿响应和取消响应均不得污染 SessionBound
+    let nav_res = session
+        .rewind(
+            RewindRequest {
+                action: RewindAction::Apply,
+                checkpoint: Some(CheckpointRef {
+                    checkpoint_id: "ent-1".into(),
+                    turn_id: "pi-turn-1".into(),
+                    user_message_id: None,
+                    fingerprint: None,
+                    occurrence: None,
+                    includes_files: false,
+                }),
+                revert_files: false,
+            },
+            InvokeOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(nav_res, WitResult::Err(ref m) if !m.trim().is_empty()));
+
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+    while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+    {
+        if let AgentEvent::SessionBound(sid) = &ev {
+            panic!("超时孤儿响应或被取消响应严禁触发父会话 SessionBound，误绑为: {sid}");
+        }
+        if matches!(ev, AgentEvent::SessionEnded(_)) {
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_slash_compact_and_live_set_model_update_context_window_and_epoch() {
+    use std::os::unix::fs::PermissionsExt;
+    use zf_contracts::zeroflow_runtime::types::{OptionPatch, OptionUpdateOutcome};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let stage = tmp.path().join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let mock_bin = tmp.path().join("mock-pi-slash-compact");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"sessionFile":"/tmp/pi-slash.jsonl","model":{"contextWindow":128000}}}\n' "$id"
+      ;;
+    *'"type":"get_commands"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"commands":[]}}\n' "$id"
+      ;;
+    *'"type":"set_model"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"contextWindow":512000}}\n' "$id"
+      ;;
+    *'"type":"compact"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"summary":"斜杠压缩完成","tokensBefore":90000,"tokensAfter":6400}}\n' "$id"
+      ;;
+    *'"type":"get_session_stats"'*)
+      # 故意省略 contextWindow，验证从 set_model 响应更新的 512000 窗口生效
+      printf '{"type":"response","id":"%s","success":true,"data":{"contextTokens":6400}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let spec = base_open_spec(tmp.path(), &stage, &mock_bin);
+    let session = AgentSession::local(PiWarmSession::open(spec, mock_bin).await.unwrap());
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+    let upd = session
+        .update_options(
+            OptionPatch {
+                model: Some("magpie/gpt-5-large".into()),
+                reasoning_effort: None,
+                clear_reasoning_effort: false,
+                permission_mode: None,
+                interaction_mode: None,
+                extra_options: vec![],
+            },
+            InvokeOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(upd, WitResult::Ok(OptionUpdateOutcome::AppliedLive)));
+
+    let tid = match session
+        .start_turn(plain_turn("/compact 保留关键协议"), InvokeOpts::default())
+        .await
+        .unwrap()
+    {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("斜杠 /compact 失败: {e}"),
+    };
+
+    let mut phases = Vec::new();
+    let mut usage_opt = None;
+    let mut saw_done = false;
+    while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+    {
+        match ev {
+            AgentEvent::CompactionStatus(st) => phases.push(st.phase),
+            AgentEvent::ContextUsage(u) => usage_opt = Some(u),
+            AgentEvent::TurnCompleted(done) if done.turn_id == tid => saw_done = true,
+            _ => {}
+        }
+        if saw_done && usage_opt.is_some() {
+            break;
+        }
+    }
+    assert_eq!(phases, vec![CompactionPhase::Started, CompactionPhase::Completed]);
+    let snap = usage_opt.expect("/compact 完成后应刷新 ContextUsage");
+    assert_eq!(snap.used_tokens, 6400);
+    assert_eq!(
+        snap.context_window, 512_000,
+        "set_model 热切成功后缓存的新 contextWindow(512000) 必须生效"
+    );
+
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
 }

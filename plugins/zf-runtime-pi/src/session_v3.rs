@@ -729,9 +729,12 @@ async fn run_pi_stdout_loop(core: Arc<PiWarmCore>, stdout: tokio::process::Child
                 } else {
                     None
                 };
-                let skip_rebind = waiter.as_ref().is_some_and(|w| w.skip_session_rebind)
-                    || v.get("command").and_then(Value::as_str) == Some("fork");
-                if success && !skip_rebind {
+                // 仅当存在匹配的未跳过重绑 waiter 且未被取消时才更新父会话绑定，
+                // 防止超时迟到且缺省 command 字段或被取消的 fork 响应污染父会话 ID
+                let allow_rebind = waiter.as_ref().is_some_and(|w| !w.skip_session_rebind)
+                    && v.get("command").and_then(Value::as_str) != Some("fork")
+                    && v.pointer("/data/cancelled") != Some(&Value::Bool(true));
+                if success && allow_rebind {
                     if let Some(sf) = v
                         .pointer("/data/sessionFile")
                         .or_else(|| v.pointer("/data/sessionId"))
@@ -1541,7 +1544,10 @@ impl PiWarmSession {
             .send_rpc_command(payload, Duration::from_secs(10))
             .await
         {
-            Ok(_) => Ok(OptionUpdateOutcome::AppliedLive),
+            Ok(data) => {
+                crate::native_ops::record_known_context_window(&self.core, &data);
+                Ok(OptionUpdateOutcome::AppliedLive)
+            }
             Err(err) => {
                 let lower = err.to_ascii_lowercase();
                 if lower.contains("unknown")
@@ -1777,6 +1783,7 @@ impl AgentSessionResource for PiWarmSession {
                         subagent_id: None,
                         delta: "已完成 Pi 会话上下文压缩。\n".into(),
                     }));
+                    let post_epoch = self.core.bump_context_epoch();
                     self.core
                         .finish_active_turn(
                             Some(&turn_id),
@@ -1786,7 +1793,6 @@ impl AgentSessionResource for PiWarmSession {
                             },
                         )
                         .await;
-                    let post_epoch = self.core.bump_context_epoch();
                     crate::native_ops::spawn_refresh_session_stats(
                         Arc::clone(&self.core),
                         post_epoch,

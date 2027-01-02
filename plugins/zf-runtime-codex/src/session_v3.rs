@@ -177,6 +177,7 @@ pub(crate) struct CodexWarmCore {
     handoff_inject: Mutex<Option<CodexHandoffInjectFile>>,
     pub(crate) active_turn: std::sync::Mutex<Option<ActiveTurnState>>,
     retired_codex_turn_ids: std::sync::Mutex<RetiredTurnIds>,
+    emitted_compaction_turn_ids: std::sync::Mutex<RetiredTurnIds>,
     latest_turn_diff: std::sync::Mutex<Option<TurnDiffEvent>>,
     recorded_checkpoints: std::sync::Mutex<HashSet<String>>,
     pub(crate) pending_revert: std::sync::Mutex<Option<oneshot::Sender<Result<Value, String>>>>,
@@ -223,6 +224,22 @@ impl CodexWarmCore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(ctid);
+    }
+
+    pub(crate) fn mark_compaction_turn_emitted(&self, ctid: &str) -> bool {
+        let trimmed = ctid.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let mut guard = self
+            .emitted_compaction_turn_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.contains(trimmed) {
+            return false;
+        }
+        guard.insert(trimmed);
+        true
     }
 
     pub(crate) fn set_latest_turn_diff(&self, diff: Option<TurnDiffEvent>) {
@@ -400,6 +417,9 @@ impl CodexWarmCore {
         finishing_guard.release_now();
 
         if turn.is_compact_turn && !turn.saw_compaction_terminal {
+            if let Some(ctid) = turn.codex_turn_id.as_deref() {
+                let _ = self.mark_compaction_turn_emitted(ctid);
+            }
             let comp_ev = match &error_msg {
                 Some(e) => CompactionStatusEvent {
                     phase: CompactionPhase::Failed,
@@ -458,26 +478,28 @@ impl CodexWarmCore {
         }
         self.alive.store(false, Ordering::SeqCst);
 
-        // 若本会话尚有活跃轮次，先发送一次短超时 turn/interrupt（若进程仍存活）再释放租约
-        let active_codex_tid = self
+        // 仅当本会话存在活跃轮次（而非仅回退中）且进程仍存活时，先发短超时 turn/interrupt 再释放租约
+        let active_turn_codex_tid = self
             .active_turn
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .and_then(|t| t.codex_turn_id.clone());
-        if self.lease.server().is_alive() && self.busy.load(Ordering::SeqCst) {
-            let mut params = json!({ "threadId": self.primary_thread_id });
-            if let Some(ctid) = active_codex_tid {
-                params["turnId"] = json!(ctid);
+            .map(|t| t.codex_turn_id.clone());
+        self.fail_pending_revert("Codex 热会话已关闭，回退已中断");
+        if self.lease.server().is_alive() {
+            if let Some(active_codex_tid) = active_turn_codex_tid {
+                let mut params = json!({ "threadId": self.primary_thread_id });
+                if let Some(ctid) = active_codex_tid {
+                    params["turnId"] = json!(ctid);
+                }
+                let _ = self
+                    .lease
+                    .server()
+                    .send_rpc_request("turn/interrupt", params, Duration::from_millis(400))
+                    .await;
             }
-            let _ = self
-                .lease
-                .server()
-                .send_rpc_request("turn/interrupt", params, Duration::from_millis(400))
-                .await;
         }
 
-        self.fail_pending_revert("Codex 热会话已关闭，回退已中断");
         self.finish_active_turn(
             None,
             TurnOutcome::Completed {
@@ -596,8 +618,9 @@ async fn handle_server_notification(core: &Arc<CodexWarmCore>, method: &str, par
     let frame_codex_turn_id = extract_frame_turn_id(params);
     let is_child = frame_tid != core.primary_thread_id;
 
-    // 丢弃已退休主轮次迟到的 turn/*、item/*、error 等通知，避免在 codex_turn_id == None 窗口误收口或污染新轮次
-    if !is_child {
+    // 丢弃已退休主轮次迟到的 turn/*、item/*、error 等通知，避免在 codex_turn_id == None 窗口误收口或污染新轮次；
+    // 豁免 thread/reverted（可能携带历史锚点 turnId）与 thread/compacted（由独立去重表防重复，不因退休 turnId 吞掉）
+    if !is_child && !matches!(method, "thread/reverted" | "thread/compacted") {
         if let Some(ctid) = frame_codex_turn_id {
             if core.is_codex_turn_retired(ctid) {
                 return;
@@ -990,8 +1013,8 @@ async fn handle_server_notification(core: &Arc<CodexWarmCore>, method: &str, par
 
             // 防止陈旧/已强杀轮次迟到的 turn/completed 误收口后续新轮次（含 codex_turn_id 尚未回填的窗口）
             let matched_local_tid = {
-                let guard = core.active_turn.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(cur) = guard.as_ref() else {
+                let mut guard = core.active_turn.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(cur) = guard.as_mut() else {
                     if let Some(ev_ctid) = completed_codex_tid {
                         core.retire_codex_turn_id(ev_ctid);
                     }
@@ -1005,6 +1028,8 @@ async fn handle_server_notification(core: &Arc<CodexWarmCore>, method: &str, par
                         if active_ctid != ev_ctid {
                             return;
                         }
+                    } else {
+                        cur.codex_turn_id = Some(ev_ctid.to_string());
                     }
                 }
                 cur.turn_id.clone()
@@ -1267,6 +1292,11 @@ pub struct CodexWarmSession {
 }
 
 impl CodexWarmSession {
+    #[cfg(test)]
+    pub(crate) fn core_for_test(&self) -> Arc<CodexWarmCore> {
+        Arc::clone(&self.core)
+    }
+
     pub async fn open(spec: SessionOpenSpec, binary: String) -> Result<Self, String> {
         Self::open_with_pool(spec, binary, global_shared_server_pool()).await
     }
@@ -1355,6 +1385,7 @@ impl CodexWarmSession {
             handoff_inject: Mutex::new(handoff_inject),
             active_turn: std::sync::Mutex::new(None),
             retired_codex_turn_ids: std::sync::Mutex::new(RetiredTurnIds::new()),
+            emitted_compaction_turn_ids: std::sync::Mutex::new(RetiredTurnIds::new()),
             latest_turn_diff: std::sync::Mutex::new(None),
             recorded_checkpoints: std::sync::Mutex::new(HashSet::new()),
             pending_revert: std::sync::Mutex::new(None),

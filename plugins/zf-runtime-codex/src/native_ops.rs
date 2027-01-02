@@ -250,20 +250,26 @@ pub(crate) async fn handle_thread_compacted(
         }
     };
 
-    // 检查是否属于当前活跃的手动压缩轮次；若已发过终态则去重，避免重复广播
-    let (compact_local_tid, should_emit) = {
+    // 检查是否属于当前活跃的手动压缩轮次；若同一轮次已发过终态（含 turn/completed 抢先收口）则严格去重
+    let (compact_local_tid, active_codex_tid, first_for_active) = {
         let mut guard = core.active_turn.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_mut() {
             Some(cur) if cur.is_compact_turn => {
                 let first = !cur.saw_compaction_terminal;
                 cur.saw_compaction_terminal = true;
-                (Some(cur.turn_id.clone()), first)
+                (Some(cur.turn_id.clone()), cur.codex_turn_id.clone(), first)
             }
-            _ => (None, true),
+            _ => (None, None, true),
         }
     };
 
-    if should_emit {
+    let dedup_tid = frame_codex_turn_id.or(active_codex_tid.as_deref());
+    let first_by_tid = match dedup_tid {
+        Some(ctid) => core.mark_compaction_turn_emitted(ctid),
+        None => true,
+    };
+
+    if first_for_active && first_by_tid {
         core.hub.emit(AgentEvent::CompactionStatus(status_ev));
     }
 
@@ -318,8 +324,14 @@ pub(crate) async fn fork_session(
     if !core.alive.load(Ordering::SeqCst) || core.closing.load(Ordering::SeqCst) {
         return Err("Codex 热会话已关闭，无法执行分叉".into());
     }
-    if core.rewinding.load(Ordering::SeqCst) {
-        return Err("Codex 当前正在执行回退操作，请等待完成后再分叉".into());
+    let is_compacting = core
+        .active_turn
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|cur| cur.is_compact_turn);
+    if core.rewinding.load(Ordering::SeqCst) || is_compacting {
+        return Err("Codex 当前正在执行回退或压缩操作，请等待完成后再分叉".into());
     }
 
     let before_turn_id = match req.at_checkpoint.as_ref() {
@@ -401,15 +413,9 @@ pub(crate) async fn rewind_session(
     let _op_guard = CodexRewindOpGuard::acquire(core)?;
     let deadline = tokio::time::Instant::now() + CODEX_REWIND_TOTAL_BUDGET;
 
-    // 必须在发送 thread/revert RPC 之前注册 thread/reverted 等待者，避免服务端先发通知造成漏接
-    let (tx, rx) = oneshot::channel::<std::result::Result<Value, String>>();
-    {
-        let mut pending = core
-            .pending_revert
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *pending = Some(tx);
-    }
+    // 必须在发送 thread/revert RPC 之前注册 thread/reverted 等待者，
+    // 并在 pending_revert 锁内二次校验 alive/closing，与 shutdown_session 形成全序同步彻底消除 lost-wakeup
+    let rx = register_pending_revert(core)?;
     let mut waiter_guard = PendingRevertGuard::new(core);
 
     let rpc_budget = remaining_budget(deadline, "thread/revert")?;
@@ -499,6 +505,23 @@ pub(crate) async fn rewind_session(
         reverted_files: Vec::new(),
         summary,
     })
+}
+
+/// 在 `pending_revert` 互斥锁内先复核 `alive`/`closing` 再写入等待者，
+/// 与 `shutdown_session`（先置 `closing=true` 再锁 `pending_revert` 排空）形成全序同步，杜绝 lost-wakeup。
+pub(crate) fn register_pending_revert(
+    core: &CodexWarmCore,
+) -> std::result::Result<oneshot::Receiver<std::result::Result<Value, String>>, String> {
+    let (tx, rx) = oneshot::channel::<std::result::Result<Value, String>>();
+    let mut pending = core
+        .pending_revert
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !core.alive.load(Ordering::SeqCst) || core.closing.load(Ordering::SeqCst) {
+        return Err("Codex 热会话已关闭，无法执行回退".into());
+    }
+    *pending = Some(tx);
+    Ok(rx)
 }
 
 #[cfg(test)]

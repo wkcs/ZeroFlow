@@ -848,3 +848,340 @@ done
 
     let _ = session.close(InvokeOpts::default()).await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_thread_reverted_with_retired_turn_id_and_late_thread_compacted_not_dropped() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_home = tmp.path().join("codex-home");
+    let stage_dir = tmp.path().join("stage");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    let mock_bin = tmp.path().join("mock-codex-retired-events");
+    let script = r#"#!/bin/sh
+turn_seq=0
+while IFS= read -r line; do
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"serverInfo":{"name":"mock-codex-retired","version":"0.120.0"}}}\n' "$id"
+      ;;
+    *'"method":"skills/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[]}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thr_ret_1"}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      turn_seq=$((turn_seq + 1))
+      trn="trn_ret_${turn_seq}"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"%s"}}}\n' "$id" "$trn"
+      printf '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr_ret_1","turn":{"id":"%s"}}}\n' "$trn"
+      printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr_ret_1","turn":{"id":"%s","status":"completed"}}}\n' "$trn"
+      case "$line" in
+        *'"text":"EMIT_LATE_COMPACT"'*)
+          # 普通轮次已退休后迟到两次 thread/compacted（同 turnId），应发射一次且去重第二次
+          printf '{"jsonrpc":"2.0","method":"thread/compacted","params":{"threadId":"thr_ret_1","turnId":"%s","summary":"迟到自动压缩","preTokens":50000,"postTokens":10000}}\n' "$trn"
+          printf '{"jsonrpc":"2.0","method":"thread/compacted","params":{"threadId":"thr_ret_1","turnId":"%s","summary":"迟到自动压缩","preTokens":50000,"postTokens":10000}}\n' "$trn"
+          ;;
+      esac
+      ;;
+    *'"method":"thread/revert"'*)
+      btid=$(printf "%s" "$line" | sed -n 's/.*"beforeTurnId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"reverted":true}}\n' "$id"
+      # 携带已退休的历史 turnId 发送 thread/reverted，严禁被 retired_codex_turn_ids 误丢弃
+      printf '{"jsonrpc":"2.0","method":"thread/reverted","params":{"threadId":"thr_ret_1","turnId":"%s","beforeTurnId":"%s"}}\n' "$btid" "$btid"
+      ;;
+    *'"method":"thread/compact/start"'*)
+      turn_seq=$((turn_seq + 1))
+      trn="trn_cmp_late_${turn_seq}"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"%s"}}}\n' "$id" "$trn"
+      # 故意先发 turn/completed 再发同 turnId 的 thread/compacted，验证不重复发射 Completed
+      printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr_ret_1","turn":{"id":"%s","status":"completed"}}}\n' "$trn"
+      printf '{"jsonrpc":"2.0","method":"thread/compacted","params":{"threadId":"thr_ret_1","turnId":"%s","summary":"迟到重复广播"}}\n' "$trn"
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pool = Arc::new(SharedAppServerPool::new());
+    let spec = base_open_spec(tmp.path(), &stage_dir, &fake_home, &mock_bin);
+    let session = AgentSession::local(
+        CodexWarmSession::open_with_pool(spec, mock_bin.display().to_string(), pool)
+            .await
+            .unwrap(),
+    );
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+    // 1. 跑完普通轮次（trn_ret_1 进入 retired_codex_turn_ids），且后置收到两条同 turnId 迟到 thread/compacted
+    let t1 = match session
+        .start_turn(plain_turn("EMIT_LATE_COMPACT"), InvokeOpts::default())
+        .await
+        .unwrap()
+    {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("{e}"),
+    };
+    let mut cp_opt = None;
+    let mut saw_t1_done = false;
+    let mut late_compact_count = 0usize;
+    while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+    {
+        match ev {
+            AgentEvent::CheckpointRecorded(cp) => cp_opt = Some(cp),
+            AgentEvent::TurnCompleted(done) if done.turn_id == t1 => saw_t1_done = true,
+            AgentEvent::CompactionStatus(st) if st.phase == CompactionPhase::Completed => {
+                late_compact_count += 1;
+                assert_eq!(st.summary.as_deref(), Some("迟到自动压缩"));
+                if saw_t1_done {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let cp = cp_opt.expect("应捕获已退休轮次的 checkpoint");
+    assert_eq!(cp.checkpoint_id, "trn_ret_1");
+    assert_eq!(late_compact_count, 1, "迟到 thread/compacted 不得被吞且必须按 turnId 去重");
+
+    // 2. 用已退休的 trn_ret_1 回退，mock 在 thread/reverted 中携带 turnId=trn_ret_1，必须成功唤醒
+    let rw_res = session
+        .rewind(
+            RewindRequest {
+                action: RewindAction::Apply,
+                checkpoint: Some(cp),
+                revert_files: false,
+            },
+            InvokeOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(rw_res, WitResult::Ok(ref r) if !r.files_reverted),
+        "携带已退休 turnId 的 thread/reverted 不得被误丢弃，实际: {rw_res:?}"
+    );
+
+    // 3. 手动压缩时若 turn/completed 先于 thread/compacted 到达，二者合计数仍只能发射一次 Completed
+    let cmp = session.compact(None, InvokeOpts::default()).await.unwrap();
+    assert!(matches!(cmp, WitResult::Ok(())));
+
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+    let mut manual_completed = 0usize;
+    while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+    {
+        if let AgentEvent::CompactionStatus(st) = &ev {
+            if st.phase == CompactionPhase::Completed {
+                manual_completed += 1;
+            }
+        }
+        if matches!(ev, AgentEvent::SessionEnded(_)) {
+            break;
+        }
+    }
+    assert_eq!(
+        manual_completed, 1,
+        "turn/completed 先收口后再收到同 turnId 的 thread/compacted 不得重复发射 Completed"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_rewind_shutdown_has_no_lost_wakeup_and_omits_turn_interrupt() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_home = tmp.path().join("codex-home");
+    let stage_dir = tmp.path().join("stage");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    let rpc_log = tmp.path().join("rpc.log");
+    let mock_bin = tmp.path().join("mock-codex-close-during-revert");
+    let script = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  printf "%s\n" "$line" >> "{rpc_log}"
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serverInfo":{{"name":"mock-codex-close","version":"0.120.0"}}}}}}\n' "$id"
+      ;;
+    *'"method":"skills/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"data":[]}}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"thr_close_1"}}}}}}\n' "$id"
+      ;;
+    *'"method":"thread/revert"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"reverted":true}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","method":"error","params":{{"threadId":"thr_close_1","message":"WAIT_FOR_CLOSE"}}}}\n'
+      ;;
+  esac
+done
+"#,
+        rpc_log = rpc_log.display(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pool = Arc::new(SharedAppServerPool::new());
+    let spec = base_open_spec(tmp.path(), &stage_dir, &fake_home, &mock_bin);
+    let raw_session = CodexWarmSession::open_with_pool(spec, mock_bin.display().to_string(), pool)
+        .await
+        .unwrap();
+    let core_ref = raw_session.core_for_test();
+    let session = Arc::new(AgentSession::local(raw_session));
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+    let cp = CheckpointRef {
+        checkpoint_id: "trn_wait".into(),
+        turn_id: "codex-turn-1".into(),
+        user_message_id: None,
+        fingerprint: None,
+        occurrence: None,
+        includes_files: false,
+    };
+    let sess_for_rw = Arc::clone(&session);
+    let rw_task = tokio::spawn(async move {
+        sess_for_rw
+            .rewind(
+                RewindRequest {
+                    action: RewindAction::Apply,
+                    checkpoint: Some(cp),
+                    revert_files: false,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap()
+    });
+
+    while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+    {
+        if matches!(ev, AgentEvent::Warning(ref msg) if msg == "WAIT_FOR_CLOSE") {
+            break;
+        }
+    }
+
+    // 在回退等待期间关闭会话：必须立刻唤醒 rewind 返回 Err，且因 active_turn 为空不发无意义的 turn/interrupt
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+    let rw_res = tokio::time::timeout(Duration::from_secs(2), rw_task)
+        .await
+        .expect("关闭会话时等待 thread/reverted 不得发生 lost-wakeup 挂死")
+        .unwrap();
+    assert!(matches!(rw_res, WitResult::Err(ref m) if !m.trim().is_empty()));
+
+    // 关闭态直接调用 register_pending_revert 必须在锁内拒绝并保持 pending_revert=None
+    assert!(crate::native_ops::register_pending_revert(&core_ref).is_err());
+    assert!(core_ref.pending_revert.lock().unwrap().is_none());
+
+    let rpc_text = std::fs::read_to_string(&rpc_log).unwrap();
+    assert!(
+        !rpc_text.contains(r#""method":"turn/interrupt""#),
+        "仅在 rewind 中无 active_turn 时关闭会话不应发送多余 turn/interrupt"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_fork_rejected_during_active_compact_turn() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_home = tmp.path().join("codex-home");
+    let stage_dir = tmp.path().join("stage");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    let release_fifo = tmp.path().join("compact-release.fifo");
+    let mut mkfifo = tokio::process::Command::new("mkfifo");
+    zf_runtime_kit::proc::configure_isolated_command(&mut mkfifo);
+    assert!(mkfifo.arg(&release_fifo).status().await.unwrap().success());
+
+    let mock_bin = tmp.path().join("mock-codex-hold-compact");
+    let script = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serverInfo":{{"name":"mock-codex-cmp-hold","version":"0.120.0"}}}}}}\n' "$id"
+      ;;
+    *'"method":"skills/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"data":[]}}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"thr_cmp_hold"}}}}}}\n' "$id"
+      ;;
+    *'"method":"thread/compact/start"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"trn_cmp_hold"}}}}}}\n' "$id"
+      IFS= read -r _go < "{release_fifo}"
+      printf '{{"jsonrpc":"2.0","method":"thread/compacted","params":{{"threadId":"thr_cmp_hold","turnId":"trn_cmp_hold"}}}}\n'
+      ;;
+  esac
+done
+"#,
+        release_fifo = release_fifo.display(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pool = Arc::new(SharedAppServerPool::new());
+    let spec = base_open_spec(tmp.path(), &stage_dir, &fake_home, &mock_bin);
+    let session = Arc::new(AgentSession::local(
+        CodexWarmSession::open_with_pool(spec, mock_bin.display().to_string(), pool)
+            .await
+            .unwrap(),
+    ));
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+    let sess_for_cmp = Arc::clone(&session);
+    let cmp_task = tokio::spawn(async move {
+        sess_for_cmp
+            .compact(None, InvokeOpts::default())
+            .await
+            .unwrap()
+    });
+
+    while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+    {
+        if matches!(ev, AgentEvent::CompactionStatus(ref st) if st.phase == CompactionPhase::Started)
+        {
+            break;
+        }
+    }
+
+    let fork_during_cmp = session
+        .fork(
+            ForkRequest {
+                at_checkpoint: None,
+                ephemeral: true,
+                model_override: None,
+            },
+            InvokeOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(fork_during_cmp, WitResult::Err(ref m) if !m.trim().is_empty()),
+        "压缩进行中调用 fork 必须返回 Err"
+    );
+
+    tokio::fs::write(&release_fifo, b"go\n").await.unwrap();
+    let cmp_res = tokio::time::timeout(Duration::from_secs(5), cmp_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(cmp_res, WitResult::Ok(())));
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+}
