@@ -1,10 +1,11 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   applyFlowDynamicOptions,
   applyRuntimeCommandsUpdated,
   clearFlowSession,
   clearNativeSubagentStreamsForFlow,
   getDraft,
+  getFlowRuntimeV3StreamSeq,
   getFlowSessionSnapshot,
   getLiveRuntimeCommands,
   getNativeSubagentStream,
@@ -27,11 +28,23 @@ import {
   setOptimisticHuman,
   setQueuedMessages,
   setRuntimeSelection,
+  storeApplyRuntimeV3Delta,
+  storeClearQueuedMessages,
+  storeHydrateRuntimeV3State,
+  storeReorderQueuedMessage,
+  storeSetQueueHeld,
+  storeUpdateQueuedMessage,
   subscribeFlowSession,
   subscribeLiveRuntimeCommands,
   subscribeNativeSubagentStream,
   upsertFlowNativeSubagentRun,
 } from "../src/components/chat/flowSessionStore";
+import {
+  FLOW_QUEUE_STORAGE_PREFIX,
+  loadPersistedQueue,
+  makeFlowQueueStorageKey,
+  savePersistedQueue,
+} from "../src/components/chat/flowQueuePersistence";
 import { normalizeUpdateFlowRuntimeOptionsInput } from "../src/runtimeV3Types";
 import { formatActionRow } from "../src/components/chat/timelineLogic";
 import {
@@ -39,7 +52,13 @@ import {
   type AgentStreamDeltaPayload,
   type LiveStreamingTurn,
 } from "../src/components/chat/chatTypes";
-import type { RuntimeView, SubagentRunRecord, TranscriptItemRecord } from "../src/types";
+import type {
+  FlowRuntimeV3State,
+  RuntimeView,
+  SubagentRunRecord,
+  TranscriptItemRecord,
+  TurnDiffRecord,
+} from "../src/types";
 
 function makeOrchDelta(
   flowId: string,
@@ -1361,5 +1380,382 @@ describe("flowSessionStore v3 原生子代理分片与运行时选项", () => {
     const snap3 = getFlowSessionSnapshot(sessionKey);
     expect(snap3.dynamicOptions).toEqual([]);
     expect(snap3.dynamicOptionsRuntimeId).toBeNull();
+  });
+});
+
+function createMemoryStorage() {
+  const map = new Map<string, string>();
+  return {
+    map,
+    getItem(key: string): string | null {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    setItem(key: string, value: string): void {
+      map.set(key, value);
+    },
+    removeItem(key: string): void {
+      map.delete(key);
+    },
+  };
+}
+
+describe("flowSessionStore Phase 3A 实时原生状态对账、队列持久化与显式 Hold", () => {
+  const originalLocalStorageDescriptor = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "localStorage"
+  );
+
+  function installMockLocalStorage(storage: ReturnType<typeof createMemoryStorage>) {
+    Object.defineProperty(globalThis, "localStorage", {
+      value: storage,
+      configurable: true,
+      writable: true,
+    });
+  }
+
+  beforeEach(() => {
+    resetFlowSessionStoreForTests();
+  });
+
+  afterEach(() => {
+    resetFlowSessionStoreForTests();
+    if (originalLocalStorageDescriptor) {
+      Object.defineProperty(globalThis, "localStorage", originalLocalStorageDescriptor);
+    } else {
+      delete (globalThis as Record<string, unknown>).localStorage;
+    }
+  });
+
+  test("实时 context_usage / turn_diff / compaction_status 增量即时更新且不被更旧快照覆盖", () => {
+    const sessionKey = makeFlowSessionKey("local", "flow-v3-reconcile");
+    let notifies = 0;
+    const unsub = subscribeFlowSession(sessionKey, () => {
+      notifies += 1;
+    });
+
+    const seqBeforeStream = getFlowRuntimeV3StreamSeq(sessionKey);
+
+    ingestAgentDeltaBatch(
+      [
+        makeOrchDelta(
+          "flow-v3-reconcile",
+          "context_usage",
+          JSON.stringify({
+            used_tokens: 82_000,
+            context_window: 200_000,
+            auto_compact_window: 160_000,
+            cache_read_tokens: 40_000,
+            cache_write_tokens: 1_500,
+            breakdown_json: '{"system":4000}',
+            updated_at: "2027-01-02T03:00:10Z",
+          })
+        ),
+        makeOrchDelta(
+          "flow-v3-reconcile",
+          "turn_diff",
+          JSON.stringify({
+            turn_id: "turn-2",
+            unified_diff: "diff --git a/src/a.ts b/src/a.ts\n+const x = 2;\n",
+            files: [
+              {
+                path: "src/a.ts",
+                old_path: null,
+                status: "modified",
+                unified_diff: "+const x = 2;\n",
+                additions: 1,
+                deletions: 0,
+              },
+            ],
+            is_cumulative: false,
+            updated_at: "2027-01-02T03:00:10Z",
+          }),
+          { runtime_id: "codex" }
+        ),
+        makeOrchDelta(
+          "flow-v3-reconcile",
+          "compaction_status",
+          JSON.stringify({
+            phase: "started",
+            summary: "聚焦压缩中",
+            error: null,
+            pre_tokens: 82_000,
+            post_tokens: null,
+            updated_at: "2027-01-02T03:00:10Z",
+          })
+        ),
+      ],
+      "local"
+    );
+
+    const afterStream = getFlowSessionSnapshot(sessionKey);
+    expect(notifies).toBe(1);
+    // 绝不因原生状态事件误创建空白流式回复回合
+    expect(afterStream.orchestratorLiveTurn).toBeNull();
+    expect(afterStream.contextUsage?.used_tokens).toBe(82_000);
+    expect(afterStream.contextUsage?.auto_compact_window).toBe(160_000);
+    expect(afterStream.turnDiffs).toHaveLength(1);
+    expect(afterStream.turnDiffs[0]?.turn_id).toBe("turn-2");
+    expect(afterStream.turnDiffs[0]?.files[0]?.path).toBe("src/a.ts");
+    expect(afterStream.compactionStatus?.phase).toBe("started");
+    expect(getFlowRuntimeV3StreamSeq(sessionKey)).toBeGreaterThan(seqBeforeStream);
+
+    // 迟到的旧快照（更早时间戳与旧 turnDiffs）不得覆盖活跃实时流状态
+    const staleState: FlowRuntimeV3State = {
+      flow_id: "flow-v3-reconcile",
+      active_runtime_id: "codex",
+      vendor_session_id: "thr-1",
+      has_native_session: true,
+      context_usage: {
+        used_tokens: 30_000,
+        context_window: 200_000,
+        auto_compact_window: null,
+        cache_read_tokens: 5_000,
+        cache_write_tokens: 0,
+        breakdown_json: null,
+        updated_at: "2027-01-02T03:00:02Z",
+      },
+      auto_compaction_enabled: true,
+      queue_modes: {
+        steering_mode: "one-at-a-time",
+        followup_mode: "all",
+      },
+      staged_rewind: null,
+      checkpoint_ids_by_transcript: { "12": "turn-2" },
+    };
+    const staleDiffs: TurnDiffRecord[] = [
+      {
+        flow_id: "flow-v3-reconcile",
+        scope_key: "orchestrator",
+        turn_id: "turn-2",
+        runtime_id: "codex",
+        unified_diff: "diff --git a/src/a.ts b/src/a.ts\n+const x = 1;\n",
+        files: [
+          {
+            path: "src/a.ts",
+            old_path: null,
+            status: "modified",
+            unified_diff: "+const x = 1;\n",
+            additions: 1,
+            deletions: 0,
+          },
+        ],
+        is_cumulative: false,
+        updated_at: "2027-01-02T03:00:02Z",
+      },
+    ];
+
+    storeHydrateRuntimeV3State(sessionKey, staleState, {
+      turnDiffs: staleDiffs,
+      snapshotSeq: seqBeforeStream,
+    });
+
+    const afterStale = getFlowSessionSnapshot(sessionKey);
+    // 流式更新的字段必须被保护，同时其他合法后端元数据照常合入
+    expect(afterStale.contextUsage?.used_tokens).toBe(82_000);
+    expect(afterStale.turnDiffs[0]?.unified_diff).toContain("const x = 2");
+    expect(afterStale.compactionStatus?.phase).toBe("started");
+    expect(afterStale.hasNativeSession).toBe(true);
+    expect(afterStale.autoCompactionEnabled).toBe(true);
+    expect(afterStale.queueSteeringMode).toBe("one-at-a-time");
+    expect(afterStale.queueFollowupMode).toBe("all");
+    expect(afterStale.checkpointByTranscriptId).toEqual({ "12": "turn-2" });
+
+    // 时间戳更旧的空快照也不得将流式 contextUsage 抹为 null
+    storeHydrateRuntimeV3State(sessionKey, {
+      ...staleState,
+      context_usage: null,
+    });
+    expect(getFlowSessionSnapshot(sessionKey).contextUsage?.used_tokens).toBe(82_000);
+
+    // 直接调用 storeApplyRuntimeV3Delta 忽略更旧时间戳，接纳更新时间戳
+    const ignored = storeApplyRuntimeV3Delta(
+      sessionKey,
+      makeOrchDelta(
+        "flow-v3-reconcile",
+        "context_usage",
+        JSON.stringify({
+          used_tokens: 10_000,
+          context_window: 200_000,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          updated_at: "2027-01-02T03:00:05Z",
+        })
+      )
+    );
+    expect(ignored).toBe(false);
+    expect(getFlowSessionSnapshot(sessionKey).contextUsage?.used_tokens).toBe(82_000);
+
+    // 较新的后端快照可正常推进 contextUsage
+    storeHydrateRuntimeV3State(sessionKey, {
+      ...staleState,
+      context_usage: {
+        used_tokens: 28_000,
+        context_window: 200_000,
+        auto_compact_window: 160_000,
+        cache_read_tokens: 12_000,
+        cache_write_tokens: 0,
+        breakdown_json: null,
+        updated_at: "2027-01-02T03:00:20Z",
+      },
+    });
+    expect(getFlowSessionSnapshot(sessionKey).contextUsage?.used_tokens).toBe(28_000);
+
+    // 显式 force: true（如 /clear 或 rewind 后）强制重置状态与清空压缩提示
+    storeHydrateRuntimeV3State(
+      sessionKey,
+      {
+        ...staleState,
+        has_native_session: false,
+        context_usage: null,
+        checkpoint_ids_by_transcript: {},
+      },
+      { force: true, turnDiffs: [] }
+    );
+    const afterForce = getFlowSessionSnapshot(sessionKey);
+    expect(afterForce.contextUsage).toBeNull();
+    expect(afterForce.compactionStatus).toBeNull();
+    expect(afterForce.turnDiffs).toEqual([]);
+    expect(afterForce.hasNativeSession).toBe(false);
+    expect(afterForce.checkpointByTranscriptId).toEqual({});
+
+    unsub();
+  });
+
+  test("队列 localStorage 持久化往返恢复、剥离大 blob、截断上限与损坏 JSON 安全回退", () => {
+    const storage = createMemoryStorage();
+    installMockLocalStorage(storage);
+
+    const sessionKey = makeFlowSessionKey("local", "flow-queue-persist");
+    const storageKey = makeFlowQueueStorageKey(sessionKey);
+    expect(storageKey).toBe(`${FLOW_QUEUE_STORAGE_PREFIX}${sessionKey}`);
+
+    setQueuedMessages(sessionKey, [
+      {
+        id: "q-1",
+        text: "先跑单测",
+        attachments: [
+          {
+            id: "att-1",
+            name: "screenshot.png",
+            size: 1024,
+            mime: "image/png",
+            kind: "image",
+            relative_path: "uploads/screenshot.png",
+            dataBase64: "A".repeat(100_000),
+            thumbnail_data_url: "data:image/png;base64,BBBB",
+            previewUrl: "blob:http://localhost/fake",
+          },
+        ],
+        createdAt: 1001,
+      },
+      {
+        id: "q-2",
+        text: "再检查护栏",
+        attachments: [],
+        createdAt: 1002,
+      },
+    ]);
+
+    // 确认已落盘且剥离 base64 / previewUrl / thumbnail_data_url 等大体积临时字段
+    const rawSaved = storage.getItem(storageKey);
+    expect(rawSaved).not.toBeNull();
+    expect(rawSaved!).not.toContain("AAAA");
+    expect(rawSaved!).not.toContain("blob:http");
+    expect(rawSaved!).not.toContain("data:image/png");
+
+    // 模拟桌面端重启重新初始化 store
+    resetFlowSessionStoreForTests();
+
+    const restored1 = getFlowSessionSnapshot(sessionKey);
+    const restored2 = getFlowSessionSnapshot(sessionKey);
+    // 引用稳定（满足 React useSyncExternalStore 要求）
+    expect(restored1).toBe(restored2);
+    expect(restored1.queuedMessages.map((q) => q.id)).toEqual(["q-1", "q-2"]);
+    expect(restored1.queuedMessages[0]?.text).toBe("先跑单测");
+    expect(restored1.queuedMessages[0]?.attachments[0]?.name).toBe("screenshot.png");
+    expect(restored1.queuedMessages[0]?.attachments[0]?.dataBase64).toBeUndefined();
+
+    // 模拟桌面端重启后尚未读取快照、直接函数式追加新草稿：不得覆盖丢失已持久化草稿
+    resetFlowSessionStoreForTests();
+    setQueuedMessages(sessionKey, (prev) => [
+      ...prev,
+      { id: "q-3", text: "重启后追加", attachments: [], createdAt: 1003 },
+    ]);
+    expect(getFlowSessionSnapshot(sessionKey).queuedMessages.map((q) => q.id)).toEqual([
+      "q-1",
+      "q-2",
+      "q-3",
+    ]);
+
+    // 上限保护：最多 20 条、单条文本上限 16KB
+    const manyItems = Array.from({ length: 25 }, (_, i) => ({
+      id: `bulk-${i}`,
+      text: i === 0 ? "x".repeat(20_000) : `条目 ${i}`,
+      attachments: [],
+      createdAt: 2000 + i,
+    }));
+    savePersistedQueue(sessionKey, manyItems, storage);
+    const loadedBounded = loadPersistedQueue(sessionKey, storage);
+    expect(loadedBounded).toHaveLength(20);
+    expect(new TextEncoder().encode(loadedBounded[0]!.text).length).toBeLessThanOrEqual(16 * 1024);
+
+    // 损坏 JSON 安全回退空数组，绝不抛出异常
+    const corruptKey = makeFlowSessionKey("local", "flow-corrupt-queue");
+    storage.setItem(makeFlowQueueStorageKey(corruptKey), "{not valid json[[");
+    resetFlowSessionStoreForTests();
+    expect(loadPersistedQueue(corruptKey, storage)).toEqual([]);
+    expect(getFlowSessionSnapshot(corruptKey).queuedMessages).toEqual([]);
+  });
+
+  test("队列重排（上移/下移）、行内编辑更新、清空与 queueHeld 跨会话保留", () => {
+    const storage = createMemoryStorage();
+    installMockLocalStorage(storage);
+
+    const keyA = makeFlowSessionKey("local", "flow-hold-a");
+    const keyB = makeFlowSessionKey("local", "flow-hold-b");
+
+    setQueuedMessages(keyA, [
+      { id: "q1", text: "第一条", attachments: [], createdAt: 10 },
+      { id: "q2", text: "第二条", attachments: [], createdAt: 20 },
+      { id: "q3", text: "第三条", attachments: [], createdAt: 30 },
+    ]);
+
+    // 上移与下移重排
+    storeReorderQueuedMessage(keyA, "q3", "up");
+    expect(getFlowSessionSnapshot(keyA).queuedMessages.map((q) => q.id)).toEqual([
+      "q1",
+      "q3",
+      "q2",
+    ]);
+    storeReorderQueuedMessage(keyA, "q1", "down");
+    expect(getFlowSessionSnapshot(keyA).queuedMessages.map((q) => q.id)).toEqual([
+      "q3",
+      "q1",
+      "q2",
+    ]);
+    // 边界位置移动应为安全 no-op
+    const snapBeforeNoop = getFlowSessionSnapshot(keyA);
+    storeReorderQueuedMessage(keyA, "q3", "up");
+    expect(getFlowSessionSnapshot(keyA)).toBe(snapBeforeNoop);
+
+    // 行内更新内容并同步持久化
+    storeUpdateQueuedMessage(keyA, "q1", "第一条（已修订）");
+    expect(getFlowSessionSnapshot(keyA).queuedMessages[1]?.text).toBe("第一条（已修订）");
+    expect(loadPersistedQueue(keyA, storage)[1]?.text).toBe("第一条（已修订）");
+
+    // 中断后显式 queueHeld = true，切换操作会话 B 互不干扰，切回会话 A 仍保持暂停态
+    storeSetQueueHeld(keyA, true);
+    expect(getFlowSessionSnapshot(keyA).queueHeld).toBe(true);
+    expect(getFlowSessionSnapshot(keyB).queueHeld).toBe(false);
+
+    setQueuedMessages(keyB, [{ id: "qb1", text: "会话B消息", attachments: [], createdAt: 40 }]);
+    expect(getFlowSessionSnapshot(keyB).queueHeld).toBe(false);
+    expect(getFlowSessionSnapshot(keyA).queueHeld).toBe(true);
+
+    // 清空队列同时重置 queueHeld 并删除 localStorage 持久化记录
+    storeClearQueuedMessages(keyA);
+    expect(getFlowSessionSnapshot(keyA).queuedMessages).toEqual([]);
+    expect(getFlowSessionSnapshot(keyA).queueHeld).toBe(false);
+    expect(storage.getItem(makeFlowQueueStorageKey(keyA))).toBeNull();
   });
 });

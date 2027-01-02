@@ -250,6 +250,16 @@ export function isSubagentLifecycleDelta(d: AgentStreamDeltaPayload): boolean {
   return d.role === "subagent_lifecycle";
 }
 
+/** 判断是否为 Phase 3A 运行时原生状态流式增量（context_usage / turn_diff / compaction_status）。 */
+export function isRuntimeV3StateDelta(d: AgentStreamDeltaPayload): boolean {
+  if (d.subagent_id?.trim()) return false;
+  return (
+    d.role === "context_usage" ||
+    d.role === "turn_diff" ||
+    d.role === "compaction_status"
+  );
+}
+
 /**
  * 按批次归约总编排 delta：`turn_end` 会结束当前流式回合；
  * 在尚未建立回合且不允许从子节点状态创建时，丢弃孤立的 child_node 事件。
@@ -277,6 +287,9 @@ export function applyOrchestratorDeltaBatch(
   };
 
   for (const d of batch) {
+    if (isRuntimeV3StateDelta(d)) {
+      continue;
+    }
     if (d.role === "turn_end") {
       chunk = [];
       current = null;

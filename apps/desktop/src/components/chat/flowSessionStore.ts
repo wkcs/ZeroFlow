@@ -12,17 +12,24 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import {
   LOCAL_HOST_ID,
+  type CompactionStatusEvent,
+  type ContextUsageSnapshot,
+  type FlowRuntimeV3State,
   type InteractionMode,
   type OptionDescriptor,
+  type QueueDeliveryMode,
   type RuntimeCommandsUpdatedPayload,
   type RuntimeOptionsUpdatedPayload,
   type RuntimePermissionEventPayload,
   type RuntimePermissionRequestPayload,
   type RuntimeView,
   type SlashCommandDescriptor,
+  type StagedRewindState,
+  type StoredNativeCheckpoint,
   type SubagentLifecyclePayload,
   type SubagentRunRecord,
   type TranscriptItemRecord,
+  type TurnDiffRecord,
 } from "../../types";
 import type {
   AgentStreamDeltaPayload,
@@ -32,10 +39,29 @@ import type {
   ToolCallItem,
 } from "./chatTypes";
 import {
+  clearPersistedQueue,
+  loadPersistedQueue,
+  savePersistedQueue,
+} from "./flowQueuePersistence";
+import {
+  applyRuntimeV3DeltaToSlice,
+  createEmptyRuntimeV3Meta,
+  EMPTY_CHECKPOINT_IDS,
+  EMPTY_CHECKPOINTS_BY_TRANSCRIPT,
+  EMPTY_TURN_DIFFS,
+  mergeRuntimeV3Snapshot,
+  mergeTurnDiffsSnapshot,
+  parseRuntimeV3StreamDelta,
+  type MergeRuntimeV3Options,
+  type RuntimeV3ReconcileMeta,
+  type RuntimeV3SnapshotSlice,
+} from "./flowRuntimeV3State";
+import {
   applyDeltaBatchToLiveTurn,
   applyOrchestratorDeltaBatch,
   isNativeSubagentStreamDelta,
   isOrchestratorDelta,
+  isRuntimeV3StateDelta,
   isSubagentLifecycleDelta,
 } from "./liveTurnDelta";
 
@@ -70,6 +96,28 @@ export interface FlowSessionSnapshot {
   sending: boolean;
   busy: boolean;
   queuedMessages: QueuedFollowupItem[];
+  /** 中断后显式暂停自动消费待发队列（按会话隔离，切换会话保留） */
+  queueHeld: boolean;
+  /** Phase 3A：当前会话是否已建立原生厂商会话 */
+  hasNativeSession: boolean;
+  /** Phase 3A：实时/快照原生上下文占用 */
+  contextUsage: ContextUsageSnapshot | null;
+  /** Phase 3A：实时上下文压缩生命周期状态 */
+  compactionStatus: CompactionStatusEvent | null;
+  /** Phase 3A：运行时原生轮次/会话 Diff 列表 */
+  turnDiffs: TurnDiffRecord[];
+  /** Phase 3A：两阶段原生回滚暂存态 */
+  stagedRewind: StagedRewindState | null;
+  /** Phase 3A：运行时原生自动压缩开关状态 */
+  autoCompactionEnabled: boolean | null;
+  /** Phase 3A：运行时原生插话队列投放模式 */
+  queueSteeringMode: QueueDeliveryMode | null;
+  /** Phase 3A：运行时原生跟进队列投放模式 */
+  queueFollowupMode: QueueDeliveryMode | null;
+  /** Phase 3A：对话记录 ID 到原生检查点主键映射 */
+  checkpointByTranscriptId: Record<string, string>;
+  /** Phase 3A：对话记录 ID 到完整原生检查点记录映射 */
+  checkpointsByTranscript: Record<string, StoredNativeCheckpoint>;
   cachedMessages: TranscriptItemRecord[];
   messagesLoaded: boolean;
   runtimeSelection: FlowRuntimeSelection | null;
@@ -114,6 +162,17 @@ export const EMPTY_FLOW_SESSION_SNAPSHOT: FlowSessionSnapshot = Object.freeze({
   sending: false,
   busy: false,
   queuedMessages: EMPTY_QUEUED,
+  queueHeld: false,
+  hasNativeSession: false,
+  contextUsage: null,
+  compactionStatus: null,
+  turnDiffs: EMPTY_TURN_DIFFS,
+  stagedRewind: null,
+  autoCompactionEnabled: null,
+  queueSteeringMode: null,
+  queueFollowupMode: null,
+  checkpointByTranscriptId: EMPTY_CHECKPOINT_IDS,
+  checkpointsByTranscript: EMPTY_CHECKPOINTS_BY_TRANSCRIPT,
   cachedMessages: EMPTY_MESSAGES,
   messagesLoaded: false,
   runtimeSelection: null,
@@ -123,6 +182,9 @@ export const EMPTY_FLOW_SESSION_SNAPSHOT: FlowSessionSnapshot = Object.freeze({
 const sessions = new Map<string, FlowSessionSnapshot>();
 const listenersByFlow = new Map<string, Set<() => void>>();
 const draftsByKey = new Map<string, FlowDraftState>();
+// Phase 3A 原生状态单调对账水位与队列 localStorage 懒加载标记（按复合会话键隔离）
+const runtimeV3MetaByFlow = new Map<string, RuntimeV3ReconcileMeta>();
+const hydratedQueueKeys = new Set<string>();
 // 原生子代理明细流独立分片（键 `${hostId}::${flowId}::${subagentId}`），严禁与父会话共用通知通道
 const nativeSubagentStreams = new Map<string, LiveStreamingTurn>();
 const nativeSubagentListeners = new Map<string, Set<() => void>>();
@@ -197,9 +259,53 @@ function notifyFlow(sessionKey: string): void {
   }
 }
 
+function extractRuntimeV3Slice(snap: FlowSessionSnapshot): RuntimeV3SnapshotSlice {
+  return {
+    hasNativeSession: snap.hasNativeSession,
+    contextUsage: snap.contextUsage,
+    compactionStatus: snap.compactionStatus,
+    turnDiffs: snap.turnDiffs,
+    stagedRewind: snap.stagedRewind,
+    autoCompactionEnabled: snap.autoCompactionEnabled,
+    queueSteeringMode: snap.queueSteeringMode,
+    queueFollowupMode: snap.queueFollowupMode,
+    checkpointByTranscriptId: snap.checkpointByTranscriptId,
+    checkpointsByTranscript: snap.checkpointsByTranscript,
+  };
+}
+
+function getOrCreateRuntimeV3Meta(normalizedKey: string): RuntimeV3ReconcileMeta {
+  let meta = runtimeV3MetaByFlow.get(normalizedKey);
+  if (!meta) {
+    meta = createEmptyRuntimeV3Meta();
+    runtimeV3MetaByFlow.set(normalizedKey, meta);
+  }
+  return meta;
+}
+
+/** 懒加载持久化队列并返回引用稳定的会话快照（零通知副作用，安全供 `useSyncExternalStore` 调用）。 */
+function ensureSessionSnapshot(normalizedKey: string): FlowSessionSnapshot {
+  const existing = sessions.get(normalizedKey);
+  if (existing) return existing;
+  if (!hydratedQueueKeys.has(normalizedKey)) {
+    hydratedQueueKeys.add(normalizedKey);
+    const persisted = loadPersistedQueue(normalizedKey);
+    if (persisted.length > 0) {
+      const hydrated: FlowSessionSnapshot = {
+        ...EMPTY_FLOW_SESSION_SNAPSHOT,
+        queuedMessages: persisted,
+      };
+      sessions.set(normalizedKey, hydrated);
+      return hydrated;
+    }
+  }
+  return EMPTY_FLOW_SESSION_SNAPSHOT;
+}
+
 function getOrCreateSnapshot(sessionKey: string): FlowSessionSnapshot {
   const key = normalizeSessionKey(sessionKey);
-  return sessions.get(key) ?? EMPTY_FLOW_SESSION_SNAPSHOT;
+  if (!key) return EMPTY_FLOW_SESSION_SNAPSHOT;
+  return ensureSessionSnapshot(key);
 }
 
 function updateSnapshot(
@@ -274,7 +380,7 @@ export function subscribeFlowSession(sessionKey: string, listener: () => void): 
 export function getFlowSessionSnapshot(sessionKey: string): FlowSessionSnapshot {
   const key = normalizeSessionKey(sessionKey);
   if (!key) return EMPTY_FLOW_SESSION_SNAPSHOT;
-  return sessions.get(key) ?? EMPTY_FLOW_SESSION_SNAPSHOT;
+  return ensureSessionSnapshot(key);
 }
 
 /** React Hook：订阅指定会话的实时态快照。 */
@@ -1051,6 +1157,7 @@ export function ingestAgentDeltaBatch(
   for (const [sessionKey, { flowId, deltas: flowBatch }] of bySessionKey.entries()) {
     const childStreamById = new Map<string, AgentStreamDeltaPayload[]>();
     const lifecycleBatch: AgentStreamDeltaPayload[] = [];
+    const v3StateBatch: AgentStreamDeltaPayload[] = [];
     const parentBatch: AgentStreamDeltaPayload[] = [];
 
     for (const d of flowBatch) {
@@ -1071,6 +1178,10 @@ export function ingestAgentDeltaBatch(
         // 携带非空 subagent_id 的非生命周期事件（如 turn_end/status）绝不落入父编排通道
         continue;
       }
+      if (isRuntimeV3StateDelta(d)) {
+        v3StateBatch.push(d);
+        continue;
+      }
       parentBatch.push(d);
     }
 
@@ -1081,8 +1192,8 @@ export function ingestAgentDeltaBatch(
       applyNativeChildDeltas(nsKey, childDeltas);
     }
 
-    // 2. 仅生命周期汇总事件或主通道/旧版节点事件才进入父会话快照更新
-    if (lifecycleBatch.length === 0 && parentBatch.length === 0) {
+    // 2. 仅生命周期汇总事件、Phase 3A 原生状态增量或主通道/旧版节点事件才进入父会话快照更新
+    if (lifecycleBatch.length === 0 && v3StateBatch.length === 0 && parentBatch.length === 0) {
       continue;
     }
 
@@ -1094,6 +1205,8 @@ export function ingestAgentDeltaBatch(
       let nextOrch = cur.orchestratorLiveTurn;
       let nextSub = cur.subagentLiveTurns;
       let nextNativeRuns = cur.nativeSubagentRuns;
+      let nextV3Slice = extractRuntimeV3Slice(cur);
+      let v3Changed = false;
 
       if (lifecycleBatch.length > 0) {
         nextNativeRuns = applyLifecycleBatchToRuns(
@@ -1104,6 +1217,20 @@ export function ingestAgentDeltaBatch(
           migratedStreamKeys
         );
       }
+      if (v3StateBatch.length > 0) {
+        let meta = getOrCreateRuntimeV3Meta(sessionKey);
+        for (const v3Delta of v3StateBatch) {
+          const parsed = parseRuntimeV3StreamDelta(v3Delta);
+          if (!parsed) continue;
+          const res = applyRuntimeV3DeltaToSlice(nextV3Slice, meta, parsed);
+          meta = res.meta;
+          if (res.changed) {
+            nextV3Slice = res.slice;
+            v3Changed = true;
+          }
+        }
+        runtimeV3MetaByFlow.set(sessionKey, meta);
+      }
       if (orchBatch.length > 0) {
         const allowCreate = cur.sending || cur.busy;
         nextOrch = applyOrchestratorDeltaBatch(cur.orchestratorLiveTurn, orchBatch, allowCreate);
@@ -1113,6 +1240,7 @@ export function ingestAgentDeltaBatch(
       }
 
       if (
+        !v3Changed &&
         nextOrch === cur.orchestratorLiveTurn &&
         nextSub === cur.subagentLiveTurns &&
         nextNativeRuns === cur.nativeSubagentRuns
@@ -1121,6 +1249,7 @@ export function ingestAgentDeltaBatch(
       }
       return {
         ...cur,
+        ...(v3Changed ? nextV3Slice : {}),
         orchestratorLiveTurn: nextOrch,
         subagentLiveTurns: nextSub,
         nativeSubagentRuns: nextNativeRuns,
@@ -1212,21 +1341,199 @@ export function clearOptimisticHuman(flowId: string): void {
   );
 }
 
+/** 获取指定会话当前 Phase 3A 流式状态单调版本号（供异步快照请求记录基线）。 */
+export function getFlowRuntimeV3StreamSeq(sessionKey: string): number {
+  const key = normalizeSessionKey(sessionKey);
+  if (!key) return 0;
+  return runtimeV3MetaByFlow.get(key)?.streamSeq ?? 0;
+}
+
+/**
+ * 将后端全量快照 `FlowRuntimeV3State` 安全对账合入会话存储。
+ * 默认按时间戳与实时流单调版本号防陈旧快照回滚；`/clear` 或回退后可传 `{ force: true }` 强制重置。
+ */
+export function storeHydrateRuntimeV3State(
+  sessionKey: string,
+  state: FlowRuntimeV3State,
+  options?: MergeRuntimeV3Options
+): void {
+  const key = normalizeSessionKey(sessionKey);
+  if (!key) return;
+  updateSnapshot(key, (cur) => {
+    const meta = getOrCreateRuntimeV3Meta(key);
+    const merged = mergeRuntimeV3Snapshot(extractRuntimeV3Slice(cur), state, meta, options);
+    runtimeV3MetaByFlow.set(key, merged.meta);
+    if (!merged.changed) return cur;
+    return {
+      ...cur,
+      ...merged.slice,
+    };
+  });
+}
+
+/** 将后端 `getSessionTurnDiffs` 返回的轮次 Diff 列表安全对账合入会话存储。 */
+export function storeHydrateTurnDiffs(
+  sessionKey: string,
+  diffs: TurnDiffRecord[],
+  options?: { force?: boolean; snapshotSeq?: number }
+): void {
+  const key = normalizeSessionKey(sessionKey);
+  if (!key) return;
+  updateSnapshot(key, (cur) => {
+    const meta = getOrCreateRuntimeV3Meta(key);
+    const merged = mergeTurnDiffsSnapshot(cur.turnDiffs, diffs, meta, options);
+    runtimeV3MetaByFlow.set(key, {
+      ...meta,
+      turnDiffByTurnId: merged.turnDiffByTurnId,
+    });
+    if (!merged.changed) return cur;
+    return {
+      ...cur,
+      turnDiffs: merged.turnDiffs,
+    };
+  });
+}
+
+/**
+ * 直接消费单条 Phase 3A 原生状态流式增量（`context_usage` / `turn_diff` / `compaction_status`）。
+ * 返回 `true` 表示已接纳并推进快照；非法载荷或被更旧时间戳拒绝时返回 `false`。
+ */
+export function storeApplyRuntimeV3Delta(
+  sessionKey: string,
+  delta: AgentStreamDeltaPayload
+): boolean {
+  const key = normalizeSessionKey(sessionKey);
+  if (!key) return false;
+  const parsed = parseRuntimeV3StreamDelta(delta);
+  if (!parsed) return false;
+  let applied = false;
+  updateSnapshot(key, (cur) => {
+    const meta = getOrCreateRuntimeV3Meta(key);
+    const res = applyRuntimeV3DeltaToSlice(extractRuntimeV3Slice(cur), meta, parsed);
+    runtimeV3MetaByFlow.set(key, res.meta);
+    if (!res.changed) return cur;
+    applied = true;
+    return {
+      ...cur,
+      ...res.slice,
+    };
+  });
+  return applied;
+}
+
 export function setQueuedMessages(
   flowId: string,
   updater:
     | QueuedFollowupItem[]
     | ((prev: QueuedFollowupItem[]) => QueuedFollowupItem[])
 ): void {
-  updateSnapshot(flowId, (cur) => {
+  const key = normalizeSessionKey(flowId);
+  if (!key) return;
+  // 仅直接数组覆盖时才提前标记已加载；函数式增量更新必须先完成持久化队列懒加载，防止丢失重启前的旧草稿
+  if (typeof updater !== "function") {
+    hydratedQueueKeys.add(key);
+  }
+  let persistedNext: QueuedFollowupItem[] | null = null;
+  updateSnapshot(key, (cur) => {
     const next = typeof updater === "function" ? updater(cur.queuedMessages) : updater;
     if (next === cur.queuedMessages) return cur;
     if (next.length === 0 && cur.queuedMessages.length === 0) return cur;
+    const normalizedNext = next.length === 0 ? EMPTY_QUEUED : next;
+    persistedNext = normalizedNext;
     return {
       ...cur,
-      queuedMessages: next.length === 0 ? EMPTY_QUEUED : next,
+      queuedMessages: normalizedNext,
     };
   });
+  if (persistedNext !== null) {
+    savePersistedQueue(key, persistedNext);
+  }
+}
+
+/** 显式设置指定会话的待发队列暂停态（按会话隔离，切走会话后依然保留）。 */
+export function storeSetQueueHeld(sessionKey: string, held: boolean): void {
+  updateSnapshot(sessionKey, (cur) => (cur.queueHeld === held ? cur : { ...cur, queueHeld: held }));
+}
+
+/** 将队列中指定条目上移、下移或移至指定索引，并自动同步持久化存储。 */
+export function storeReorderQueuedMessage(
+  sessionKey: string,
+  id: string,
+  direction: "up" | "down" | number
+): void {
+  const targetId = id.trim();
+  if (!targetId) return;
+  setQueuedMessages(sessionKey, (prev) => {
+    const fromIdx = prev.findIndex((item) => item.id === targetId);
+    if (fromIdx === -1) return prev;
+    let toIdx = fromIdx;
+    if (direction === "up") {
+      toIdx = fromIdx - 1;
+    } else if (direction === "down") {
+      toIdx = fromIdx + 1;
+    } else if (typeof direction === "number" && Number.isFinite(direction)) {
+      toIdx = Math.max(0, Math.min(prev.length - 1, Math.floor(direction)));
+    }
+    if (toIdx < 0 || toIdx >= prev.length || toIdx === fromIdx) {
+      return prev;
+    }
+    const next = [...prev];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    return next;
+  });
+}
+
+/** 行内编辑更新指定排队消息的文本或附件，并自动同步持久化存储；若更新后完全为空则自动移除。 */
+export function storeUpdateQueuedMessage(
+  sessionKey: string,
+  id: string,
+  patch: string | { text?: string; attachments?: ChatAttachment[] }
+): void {
+  const targetId = id.trim();
+  if (!targetId) return;
+  setQueuedMessages(sessionKey, (prev) => {
+    const idx = prev.findIndex((item) => item.id === targetId);
+    if (idx === -1) return prev;
+    const cur = prev[idx];
+    const nextText =
+      typeof patch === "string" ? patch : patch.text !== undefined ? patch.text : cur.text;
+    const nextAttachments =
+      typeof patch === "string"
+        ? cur.attachments
+        : patch.attachments !== undefined
+          ? patch.attachments
+          : cur.attachments;
+    if (nextText === cur.text && nextAttachments === cur.attachments) {
+      return prev;
+    }
+    if (!nextText.trim() && nextAttachments.length === 0) {
+      return prev.filter((item) => item.id !== targetId);
+    }
+    const next = [...prev];
+    next[idx] = {
+      ...cur,
+      text: nextText,
+      attachments: nextAttachments,
+    };
+    return next;
+  });
+}
+
+/** 清空指定会话的全部待发队列、解除 `queueHeld` 暂停态并删除持久化存储记录。 */
+export function storeClearQueuedMessages(sessionKey: string): void {
+  const key = normalizeSessionKey(sessionKey);
+  if (!key) return;
+  hydratedQueueKeys.add(key);
+  updateSnapshot(key, (cur) => {
+    if (cur.queuedMessages.length === 0 && !cur.queueHeld) return cur;
+    return {
+      ...cur,
+      queuedMessages: EMPTY_QUEUED,
+      queueHeld: false,
+    };
+  });
+  clearPersistedQueue(key);
 }
 
 /** 缓存最新已落盘消息；若乐观用户消息对应的真实记录已到达，则自动清除乐观消息。 */
@@ -1628,14 +1935,19 @@ export function clearFlowSession(sessionKey: string): void {
     }
   }
   clearNativeSubagentStreamsForFlow(resolved);
+  runtimeV3MetaByFlow.delete(resolved);
+  hydratedQueueKeys.delete(resolved);
+  clearPersistedQueue(resolved);
   notifyFlow(resolved);
 }
 
-/** 仅用于单元测试：清空全部缓存状态与订阅者。 */
+/** 仅用于单元测试：清空全部内存缓存状态与订阅者（保留外部 localStorage 以便验证持久化往返）。 */
 export function resetFlowSessionStoreForTests(): void {
   sessions.clear();
   draftsByKey.clear();
   listenersByFlow.clear();
+  runtimeV3MetaByFlow.clear();
+  hydratedQueueKeys.clear();
   nativeSubagentStreams.clear();
   nativeSubagentListeners.clear();
   nativeSubagentOrphanResults.clear();

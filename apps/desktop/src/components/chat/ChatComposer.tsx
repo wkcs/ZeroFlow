@@ -590,6 +590,9 @@ export function ChatComposer({
       pluginCommands,
       sharedSkills,
       supportsCompact,
+      capabilities: activeRuntime?.scan?.capabilities ?? null,
+      hasNativeSession: sessionSnap.hasNativeSession,
+      hasTurnDiffs: sessionSnap.turnDiffs.length > 0,
       isAtPromptStart: !selectedCommand && slashTrigger.rangeStart === 0,
     }).filter((item) => !hideModelPicker || item.command.trim().toLowerCase() !== "/model");
     return searchSlashMenuItems(available, slashTrigger.query);
@@ -598,6 +601,9 @@ export function ChatComposer({
     selectedCommand,
     selectedRuntimeId,
     activeRuntime?.display_name,
+    activeRuntime?.scan?.capabilities,
+    sessionSnap.hasNativeSession,
+    sessionSnap.turnDiffs.length,
     flowScope,
     effectiveProviderCommands,
     pluginCommands,
